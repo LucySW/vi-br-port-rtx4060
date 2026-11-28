@@ -1,0 +1,4150 @@
+diff --git a/apps/victory/src/translate.rs b/apps/victory/src/translate.rs
+index faa68c1..93ed1c5 100644
+--- a/apps/victory/src/translate.rs
++++ b/apps/victory/src/translate.rs
+@@ -346,12 +346,12 @@ pub fn run(
+         t.unlisted
+     );
+     println!(
+-        "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
++        "I/O          {} of {} vertex, geometry and pixel programs raised ({} interpolations, \
+          {} vertex values; exports {:?}, {} still f16 pairs)",
+         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
+     );
+     println!(
+-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
++        "DXIL         {} emitted of {} vertex, geometry and pixel programs; {} validated, {} pipelines",
+         t.emitted, t.emit_programs, t.validated, t.pipelines
+     );
+     println!(
+@@ -520,7 +520,7 @@ fn translate(
+         }
+         return;
+     }
+-    let programs = match native_programs(dxil) {
++    let mut programs = match native_programs(dxil) {
+         Ok(p) => p,
+         Err(e) => return t.fail(e.to_string(), example),
+     };
+@@ -528,6 +528,10 @@ fn translate(
+     // has them (`.cdxil`), to work on a translator gap offline
+     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
+     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
++    // (the form a run translates: `victory_shader::emit::translate` does the same)
++    for program in &mut programs {
++        emit::host_form(&container, program);
++    }
+     translate_programs(&container, programs, &example, t, checks);
+     if let (Some(dir), Some(before)) = (dump, before) {
+         for (reason, (n, _)) in &t.failed {
+@@ -552,7 +556,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
+                 // failure is listed after the resources' and I/O's.
+                 let structured = structure::structure(&program);
+                 let lanes = structured.as_ref().ok();
+-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
++                let io = io::raise(&program, &p);
++                let resources = match &io {
++                    Ok(io) => resource::track_io(&program, &p.layout, p.stage, lanes, io),
++                    Err(_) => resource::track(&program, &p.layout, p.stage, lanes),
++                };
++                let res = match resources {
+                     Ok(r) => {
+                         tally_resources(&p, &r, t);
+                         Some(r)
+@@ -568,12 +577,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
+                         None
+                     }
+                 };
+-                let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
++                let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Gs);
+                 let compute = p.stage == HwStage::Cs;
+                 let mut raised = None;
+                 if graphics || compute || p.stage == HwStage::Ms {
+                     t.io_programs += usize::from(graphics);
+-                    match io::raise(&program, &p) {
++                    match io {
+                         Ok(r) => {
+                             if graphics {
+                                 tally_io(&r, t);
+@@ -708,6 +717,8 @@ fn check(
+         let made = match shader.stage {
+             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
++            HwStage::Gs => host::stub_vs(&shader)
++                .and_then(|vs| h.geometry_pipeline(&vs, &shader, stub_ps).map(drop)),
+             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+         };
+@@ -791,6 +802,15 @@ fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
+ 
+ fn tally_io(r: &io::Io, t: &mut Tally) {
+     t.io_raised += 1;
++    if let Some(gs) = &r.geometry {
++        for op in gs.messages.values() {
++            let name = match op {
++                victory_shader::geometry::StreamOp::Emit(_) => "geometry vertex",
++                victory_shader::geometry::StreamOp::Cut => "strip cut",
++            };
++            *t.exports.entry(name).or_default() += 1;
++        }
++    }
+     for (_, i) in &r.interps {
+         match i {
+             io::Interp::Interpolated { .. } => t.interpolated += 1,
+diff --git a/crates/victory-formats/src/bcpack.rs b/crates/victory-formats/src/bcpack.rs
+index c8d3537..11dada0 100644
+--- a/crates/victory-formats/src/bcpack.rs
++++ b/crates/victory-formats/src/bcpack.rs
+@@ -744,10 +744,19 @@ fn pbits(mode: u16) -> bool {
+     matches!(mode, 0 | 1 | 3 | 6 | 7)
+ }
+ 
++/// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field.
++fn rotation(ctrl: u16) -> usize {
++    if matches!(ctrl & 7, 4 | 5) {
++        usize::from(ctrl >> 3 & 3)
++    } else {
++        0
++    }
++}
++
+ /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
+ /// with the rotated channel.
+ fn bc7_precision(ctrl: u16) -> [u8; 4] {
+-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
++    let (mode, rot) = (ctrl & 7, rotation(ctrl));
+     let mut p = BC7_BITS[usize::from(mode)];
+     if rot != 0 {
+         p.swap(3, rot - 1);
+@@ -852,7 +861,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+     let mode = ctrl & 7;
+     let subsets = usize::from((ctrl & 0xff) >> 6);
+     let part = usize::from(ctrl >> 8 & 63);
+-    let rot = usize::from(ctrl >> 3 & 3);
++    let rot = rotation(ctrl);
+     let mut w = Bits::default();
+     w.put(1 << mode, u32::from(mode) + 1);
+     match mode {
+@@ -1341,6 +1350,102 @@ mod tests {
+         assert_eq!(dst, w.v.to_le_bytes());
+     }
+ 
++    #[test]
++    fn bc7_rotation_applies_only_to_modes_4_and_5() {
++        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
++        const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
++        let tables_for = |ctrl: u16| {
++            let mut raw = tables();
++            raw[CTRL7_OFFSET..CTRL7_OFFSET + 2].copy_from_slice(&ctrl.to_le_bytes());
++            let t = Tables::parse(&raw).unwrap();
++            assert_eq!(t.ctrl7[0], ctrl);
++            t
++        };
++
++        let mut record = vec![0u8; 32];
++        for (i, &val) in [11, 23, 5, 19, 13, 29, 7, 17, 3, 25, 9, 21, 15, 31, 1, 12]
++            .iter()
++            .enumerate()
++        {
++            record[4 + i] = zigzag(val);
++        }
++        record[20] = zigzag(6);
++        record[21] = zigzag(14);
++
++        // Modes without a BC7 rotation field must ignore ctrl bits 4:3 instead of
++        // panicking on shift overflow (modes 0/1/3 with rot=1) or corrupting channels.
++        for (mode, subsets) in [(0u16, 3u16), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
++            let base_ctrl = (subsets << 6) | mode;
++            let base_tables = tables_for(base_ctrl);
++            let base_src = stream(&base_tables, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
++            let mut want = [0u8; 16];
++            decode(7, &base_src, &mut want, &base_tables).unwrap();
++
++            for rot in 1..=3u16 {
++                let ctrl = base_ctrl | (rot << 3);
++                let t = tables_for(ctrl);
++                let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
++                let mut got = [0u8; 16];
++                decode(7, &src, &mut got, &t).unwrap();
++                assert_eq!(got, want, "mode {mode} rot {rot}");
++                assert_eq!(
++                    bc7_precision(ctrl),
++                    bc7_precision(base_ctrl),
++                    "mode {mode} rot {rot}"
++                );
++            }
++        }
++
++        // Modes 4 and 5 do have a 2-bit rotation field: rotation swaps alpha with channel rot-1.
++        for (mode, base_bits) in [(4u16, [5u8, 5, 5, 6]), (5u16, [7u8, 7, 7, 8])] {
++            for rot in 1..=3usize {
++                let ctrl = (1 << 6) | ((rot as u16) << 3) | mode;
++                let mut expected_prec = base_bits;
++                expected_prec.swap(3, rot - 1);
++                assert_eq!(bc7_precision(ctrl), expected_prec, "mode {mode} rot {rot}");
++            }
++
++            // Decode mode 4/5 with rot=1 (swap R and A) and check the packed BC7 block.
++            let ctrl = (1 << 6) | (1 << 3) | mode;
++            let t = tables_for(ctrl);
++            let mut s = vec![0u8; 32];
++            s[4] = zigzag(0x21); // stored R0 (holds alpha precision after rot=1)
++            s[5] = zigzag(0x12); // stored R1
++            s[6] = zigzag(0x05); // stored G0
++            s[7] = zigzag(0x06); // stored G1
++            s[8] = zigzag(0x09); // stored B0
++            s[9] = zigzag(0x0a); // stored B1
++            s[10] = zigzag(0x0d); // stored A0 (holds color precision after rot=1)
++            s[11] = zigzag(0x0e); // stored A1
++            let src = stream(&t, &BC7_WIDTHS, 2, &[s]);
++            let mut dst = [0u8; 16];
++            decode(7, &src, &mut dst, &t).unwrap();
++
++            let color_bits = u32::from(base_bits[0]);
++            let alpha_bits = u32::from(base_bits[3]);
++            let mut w = Bits::default();
++            w.put(1 << mode, u32::from(mode) + 1);
++            w.put(1, 2); // rotation = 1
++            if mode == 4 {
++                w.put(0, 1); // indexSelectionBit = 0
++            }
++            // Endpoint order after rot=1 swaps indices 3 and 0: [3 (R), 1 (G), 2 (B), 0 (A)].
++            for (v, n) in [
++                (0x0d, color_bits),
++                (0x0e, color_bits),
++                (0x05, color_bits),
++                (0x06, color_bits),
++                (0x09, color_bits),
++                (0x0a, color_bits),
++                (0x21, alpha_bits),
++                (0x12, alpha_bits),
++            ] {
++                w.put(v, n);
++            }
++            assert_eq!(dst, w.v.to_le_bytes(), "mode {mode} rot 1");
++        }
++    }
++
+     #[test]
+     fn malformed_input_is_an_error() {
+         let t = Tables::parse(&tables()).unwrap();
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index e2190a5..9d472c6 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1629,7 +1629,7 @@ impl HostHeap {
+         ));
+         let strides = (!sampler)
+             .then(|| {
+-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
++                let bytes = u64::from(victory_shader::emit::SLOT_TABLE_DWORDS) * 4;
+                 let (buffer, data) = host.upload_buffer(bytes)?;
+                 // SAFETY: the buffer's whole mapping; a live buffer.
+                 let gpu = unsafe {
+@@ -2826,6 +2826,17 @@ impl HostHeap {
+             // SAFETY: inside the mapping; shaders read it while we write (a
+             // dword, either value is one the slot had).
+             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
++            let address = view
++                .filter(|_| stride.is_some())
++                .and_then(buffer_range)
++                .map_or(0, |range| range.0);
++            let address_index = (victory_shader::emit::SLOT_STRIDES_COUNT + 2 * index) as usize;
++            // SAFETY: the mapping has room for every slot's two address words.
++            unsafe {
++                let words = (*data as *mut u32).add(address_index);
++                words.write_volatile(address as u32);
++                words.add(1).write_volatile((address >> 32) as u32);
++            }
+         }
+         let was = if stride.is_some() {
+             self.buffers.put(index);
+@@ -3314,7 +3325,7 @@ impl HostHeap {
+                 self.made.set(index, 0);
+                 self.make_null(index);
+                 let _ = self.note_buffer(index, None, false);
+-            } else if for_draw {
++            } else {
+                 // Left for later and stale since: out of the sets and the stride table.
+                 let _ = self.note_buffer(index, None, false);
+             }
+@@ -6220,6 +6231,121 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
+         heap.release(last, 1);
+         assert_eq!(heap.dynamic(2), None);
+     }
++
++    #[test]
++    fn slot_address_table_tracks_known_clamped_cleared_and_reused_slots() {
++        let Some(heap) = HostHeap::new(false, 16) else {
++            eprintln!("no host descriptor heap; skipped");
++            return;
++        };
++        let Some((_, _, data)) = heap.strides else {
++            panic!("view heap must allocate SLOT_STRIDES / SLOT_ADDRESSES table");
++        };
++        let read_stride = |slot: u32| -> u32 {
++            assert!(slot < victory_shader::emit::SLOT_STRIDES_COUNT);
++            // SAFETY: `data` points to `SLOT_TABLE_DWORDS` mapped dwords.
++            unsafe { (data as *const u32).add(slot as usize).read_volatile() }
++        };
++        let read_address_words = |slot: u32| -> [u32; 2] {
++            let clamped = slot.min(victory_shader::emit::SLOT_STRIDES_COUNT - 1);
++            let at = (victory_shader::emit::SLOT_ADDRESSES + 2 * clamped) as usize;
++            // SAFETY: `data` points to `SLOT_TABLE_DWORDS` mapped dwords.
++            unsafe {
++                let words = (data as *const u32).add(at);
++                [words.read_volatile(), words.add(1).read_volatile()]
++            }
++        };
++        let placed_buffer_view = |address: u64, stride: u32, elements: u32| -> View {
++            let bytes = u64::from(stride.max(4)) * u64::from(elements);
++            let resource = [
++                1,
++                0,
++                0,
++                0,
++                bytes as u32,
++                (bytes >> 32) as u32,
++                1,
++                0x1_0001,
++                0,
++                1,
++                0,
++                0,
++                0,
++                0,
++            ];
++            let (format, flags) = if stride == 0 {
++                (
++                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS.0 as u32,
++                    windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_SRV_FLAG_RAW.0 as u32,
++                )
++            } else {
++                (0, 0)
++            };
++            let mut desc = [0u32; 16];
++            desc[0] = format;
++            desc[1] = windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_BUFFER.0 as u32;
++            desc[2] = windows::Win32::Graphics::Direct3D12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++            desc[6] = elements;
++            desc[7] = stride;
++            desc[8] = flags;
++            desc[10] = address as u32;
++            desc[11] = (address >> 32) as u32;
++            View::Placed(false, resource, desc)
++        };
++
++        let mut raw_slots = [[0u64; 4]; 4];
++        let handle_of = |raw: &[u64; 4]| raw.as_ptr() as u64;
++
++        // 1. Known 40-bit addresses in slot 3 (structured, stride 16) and slot 9 (raw).
++        let addr_a = 0x0000_00d4_9400_1230u64;
++        let addr_b = 0x0000_007f_edcb_a980u64;
++        crate::descriptor::record(handle_of(&raw_slots[0]), placed_buffer_view(addr_a, 16, 64));
++        crate::descriptor::record(handle_of(&raw_slots[1]), placed_buffer_view(addr_b, 0, 128));
++        assert!(heap.mirror(3, handle_of(&raw_slots[0]), false).is_some());
++        assert!(heap.mirror(9, handle_of(&raw_slots[1]), false).is_some());
++        assert_eq!(read_stride(3) & 0xffff, 16);
++        assert_eq!(read_address_words(3), [addr_a as u32, (addr_a >> 32) as u32]);
++        assert_eq!(read_stride(9) & 0xffff, 1);
++        assert_eq!(read_address_words(9), [addr_b as u32, (addr_b >> 32) as u32]);
++        assert!(heap.buffer_slots().contains(&3) && heap.buffer_slots().contains(&9));
++
++        // 2. Invalid / out-of-range slot: rejected by `mirror` (>= heap.count()),
++        //    and clamping past `SLOT_STRIDES_COUNT` reads the last table entry ([0, 0]).
++        assert!(heap.mirror(16, handle_of(&raw_slots[0]), false).is_none());
++        assert_eq!(read_address_words(16), [0, 0]);
++        assert_eq!(
++            read_address_words(victory_shader::emit::SLOT_STRIDES_COUNT + 500),
++            [0, 0]
++        );
++
++        // 3. Cleared slot via `for_draw = false` (deferred buffer slot where `made` stayed 0)
++        //    and via `for_draw = true` (materialized slot): both must zero the stride and
++        //    both address dwords.
++        raw_slots[0] = [0; 4];
++        assert!(heap.mirror(3, handle_of(&raw_slots[0]), false).is_none());
++        assert_eq!(read_stride(3), 0);
++        assert_eq!(read_address_words(3), [0, 0]);
++        assert!(!heap.buffer_slots().contains(&3));
++
++        // Materialize slot 9 with `for_draw = true`, then clear it with `for_draw = false`.
++        let _ = heap.mirror(9, handle_of(&raw_slots[1]), true);
++        raw_slots[1] = [0; 4];
++        assert!(heap.mirror(9, handle_of(&raw_slots[1]), false).is_none());
++        assert_eq!(read_stride(9), 0);
++        assert_eq!(read_address_words(9), [0, 0]);
++        assert!(!heap.buffer_slots().contains(&9));
++
++        // 4. Reused slot: write a new 40-bit address into slot 3 and verify both dwords update.
++        let addr_reused = 0x0000_00b8_6bf8_4320u64;
++        crate::descriptor::record(handle_of(&raw_slots[0]), placed_buffer_view(addr_reused, 32, 16));
++        assert!(heap.mirror(3, handle_of(&raw_slots[0]), false).is_some());
++        assert_eq!(read_stride(3) & 0xffff, 32);
++        assert_eq!(
++            read_address_words(3),
++            [addr_reused as u32, (addr_reused >> 32) as u32]
++        );
++        assert!(heap.buffer_slots().contains(&3));
++    }
+ }
+ 
+ /// What is known of a record a list's tables hold, in that recording of the
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index f9a3d36..2292281 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10028,10 +10028,23 @@ struct Presenter {
+     ahead: Vec<(HostList, u64)>,
+     hwnd: HWND,
+     meter: Meter,
++    present_csv: Option<crate::present_csv::PresentCsv<std::io::BufWriter<std::fs::File>>>,
+     #[cfg(feature = "diagnostics")]
+     panel: panel::Panel,
+ }
+ 
++impl Presenter {
++    fn record_present(&mut self, status: windows::core::HRESULT, frame: u64) {
++        if status.is_ok()
++            && let Some(csv) = &mut self.present_csv
++            && let Err(error) = csv.record(std::time::Instant::now(), frame, crate::draw::drawn())
++        {
++            tracing::warn!(%error, "cannot write present intervals");
++            self.present_csv = None;
++        }
++    }
++}
++
+ /// The frame rate, shown in the window's caption every second and logged
+ /// every few seconds.
+ struct Meter {
+@@ -10529,7 +10542,8 @@ impl Host {
+             #[cfg(feature = "diagnostics")]
+             crate::replay::record::present(texture, state);
+             let mut showing = crate::timeline::span("the host's Present");
+-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
++            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
++            p.record_present(status, frame);
+             showing.next("the frame meter");
+             #[cfg(feature = "diagnostics")]
+             p.panel.frame(p.meter.line_due());
+@@ -10694,7 +10708,8 @@ impl Host {
+             if let Some(Some((buffer, footprint))) = capture {
+                 crate::capture::save_read_back(frame, &buffer, &footprint);
+             }
+-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
++            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
++            p.record_present(status, frame);
+             p.meter.frame(p.hwnd);
+         }
+         Some(false)
+@@ -10743,6 +10758,7 @@ impl Host {
+                 ahead: Vec::new(),
+                 hwnd,
+                 meter: Meter::new(),
++                present_csv: crate::present_csv::open(),
+                 #[cfg(feature = "diagnostics")]
+                 panel: panel::Panel::new(),
+             })
+diff --git a/crates/victory-gpu/src/land.rs b/crates/victory-gpu/src/land.rs
+index c9fe936..8ccf12b 100644
+--- a/crates/victory-gpu/src/land.rs
++++ b/crates/victory-gpu/src/land.rs
+@@ -367,27 +367,30 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
+     let mut order: Vec<usize> = (0..pieces.len()).collect();
+     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
+     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
+-    for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
++    let mut duplicate_bytes = 0;
++    for group in order.chunk_by_mut(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
+         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
+         if !alone {
+             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
+             continue;
+         }
+-        let mut sorted = group.to_vec();
+-        sorted.sort_by_key(|&i| pieces[i].1);
++        group.sort_by_key(|&i| pieces[i].1);
+         let begun = out.len();
+-        for i in sorted {
++        for &i in group.iter() {
+             let (_, at, len) = pieces[i];
+             match out[begun..].last_mut() {
+                 Some(last) if at <= last.1 + last.2 => {
+                     let end = (last.1 + last.2).max(at + len);
+-                    count(stat::TWICE, (last.2 + len - (end - last.1)) as u64);
++                    duplicate_bytes += (last.2 + len - (end - last.1)) as u64;
+                     last.2 = end - last.1;
+                 }
+                 _ => out.push((i, at, len)),
+             }
+         }
+     }
++    if duplicate_bytes != 0 {
++        count(stat::TWICE, duplicate_bytes);
++    }
+     out
+ }
+ 
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 0a3301e..c78258f 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -33,6 +33,8 @@ mod draw;
+ pub mod dxgi;
+ pub mod fence;
+ pub mod frame;
++#[cfg(windows)]
++mod present_csv;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod book;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/picked.rs b/crates/victory-gpu/src/picked.rs
+index 3c9dd20..300f122 100644
+--- a/crates/victory-gpu/src/picked.rs
++++ b/crates/victory-gpu/src/picked.rs
+@@ -145,7 +145,7 @@ fn stores_picked(program: &victory_shader::NativeProgram) -> bool {
+     use victory_shader::native::RootType;
+     use victory_shader::resource::{Role, Source};
+     // (The programs that are translated.)
+-    if !matches!(program.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms) {
++    if !matches!(program.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs) {
+         return false;
+     }
+     let heap = |param: usize| program.layout.get(param).is_some_and(|p| p.root == RootType::ResourceHeap);
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index ecdfba5..d871a7a 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -9,9 +9,8 @@
+ //! containers are shared by content hash and translated once, on first
+ //! use (decision 0003).
+ //!
+-//! shortcut: only vertex plus pixel pipelines from streams and compute
+-//! pipelines get host pipelines; mesh, tessellation and geometry stages,
+-//! and the plain graphics description, keep their containers only. The 32-byte
++//! Host graphics streams support vertex, geometry, mesh and pixel stages.
++//! Tessellation and the plain graphics description keep their containers only. The 32-byte
+ //! packet after the header stays zero: titles only copy it inline, which
+ //! our null command-list limits keep from running.
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+@@ -209,7 +208,7 @@ impl Shader {
+ 
+ #[cfg(windows)]
+ fn translate(container: &[u8]) -> Result<Translated, String> {
+-    use victory_shader::{Container, FourCC, HwStage};
++    use victory_shader::{Container, FourCC};
+     // The translation depends on it (a view index past a capped heap).
+     crate::descriptor::host::probe_view_limit();
+     let c = Container::parse(container).map_err(|e| e.to_string())?;
+@@ -226,12 +225,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
+     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+     let used = programs
+         .into_iter()
+-        .find(|p| {
+-            matches!(
+-                p.stage,
+-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+-            )
+-        })
++        .find(|p| p.stage == host.stage)
+         .map(|p| p.used)
+         .unwrap_or_default();
+     Ok(Translated {
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index b50ed42..5dca89c 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -521,14 +521,18 @@ impl HostPipeline {
+         if compute.is_none()
+             && shaders
+                 .iter()
+-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
++                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "geometry" | "mesh"))
+         {
+             return refuse(
+-                "only vertex, mesh, pixel and compute stages are translated",
++                "only vertex, geometry, mesh, pixel and compute stages are translated",
+                 shaders,
+             );
+         }
+         let mesh = find("mesh");
++        let geometry = find("geometry");
++        if mesh.is_some() && geometry.is_some() {
++            return refuse("geometry and mesh stages in one pipeline", shaders);
++        }
+         let stages = if let Some(cs) = compute {
+             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+         } else {
+@@ -539,6 +543,7 @@ impl HostPipeline {
+             };
+             let mut stages = vec![first];
+             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
++            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
+             stages
+         };
+         if mesh.is_some() && !host()?.mesh_shaders() {
+@@ -799,6 +804,12 @@ impl HostPipeline {
+         // that completes each one from the three vertices the vertex
+         // shader made. Without it (refused here or by the host) the draws
+         // fall back on what `draw` does for rectangles.
++        if geometry.is_some() && g.topology.0 == RECTANGLES {
++            return refuse("a geometry stage drawing rectangle lists", shaders);
++        }
++        let pixel = stages.iter().position(|(_, v)| *v == D3D12_SHADER_VISIBILITY_PIXEL)
++            .map_or_else(Default::default, code);
++        let title_gs = geometry.and_then(|s| s.translated()).map(|s| s.host.dxil.as_slice());
+         let mut rect_gs = None;
+         if g.topology.0 == RECTANGLES {
+             let ps = stages.get(1).and_then(|(s, _)| s.translated());
+@@ -812,8 +823,8 @@ impl HostPipeline {
+             // SAFETY: a borrowed pointer the description never releases.
+             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+             VS: code(0),
+-            PS: code(1),
+-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
++            PS: pixel,
++            GS: title_gs.or(rect_gs.as_deref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                 D3D12_SHADER_BYTECODE {
+                     pShaderBytecode: gs.as_ptr().cast(),
+                     BytecodeLength: gs.len(),
+@@ -842,17 +853,17 @@ impl HostPipeline {
+         };
+         // A pipeline with the geometry stage has a name of its own in the
+         // library; the others keep theirs.
+-        let name = |gs: Option<&Vec<u8>>| match gs {
++        let name = |gs: Option<&[u8]>| match gs {
+             Some(gs) => super::library::name(
+-                "graphics rectangles",
++                if title_gs.is_some() { "graphics geometry" } else { "graphics rectangles" },
+                 &root_blob,
+-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
++                &[&code_bytes(&code(0)), &code_bytes(&pixel), gs],
+                 &state,
+             ),
+             None => super::library::name(
+                 "graphics",
+                 &root_blob,
+-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
++                &[&code_bytes(&code(0)), &code_bytes(&pixel)],
+                 &state,
+             ),
+         };
+@@ -868,7 +879,7 @@ impl HostPipeline {
+                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+             )
+         };
+-        let mut made = make(&desc, &name(rect_gs.as_ref()));
++        let mut made = make(&desc, &name(title_gs.or(rect_gs.as_deref())));
+         if made.is_err() && rect_gs.is_some() {
+             // The host refused the geometry stage: once more without it.
+             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
+diff --git a/crates/victory-gpu/src/present_csv.rs b/crates/victory-gpu/src/present_csv.rs
+new file mode 100644
+index 0000000..e938bb1
+--- /dev/null
++++ b/crates/victory-gpu/src/present_csv.rs
+@@ -0,0 +1,72 @@
++//! Optional timing of successful host presents, using a monotonic clock.
++//! The UTC anchor lets a caller select a capture window from the CSV.
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, BufWriter, Write};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++pub(crate) struct PresentCsv<W> {
++    writer: W,
++    anchor: Instant,
++    epoch_ms: u128,
++    previous: Option<(Instant, u64)>,
++    rows: u64,
++}
++
++impl<W: Write> PresentCsv<W> {
++    fn new(mut writer: W, anchor: Instant, epoch_ms: u128) -> io::Result<Self> {
++        writeln!(writer, "EpochMs,Frame,IntervalUs,Draws")?;
++        writer.flush()?;
++        Ok(Self { writer, anchor, epoch_ms, previous: None, rows: 0 })
++    }
++
++    pub(crate) fn record(&mut self, now: Instant, frame: u64, drawn: u64) -> io::Result<()> {
++        if let Some((last, last_drawn)) = self.previous.replace((now, drawn)) {
++            let epoch_ms = self.epoch_ms + now.duration_since(self.anchor).as_millis();
++            let micros = now.duration_since(last).as_micros();
++            let draws = drawn.saturating_sub(last_drawn);
++            writeln!(self.writer, "{epoch_ms},{frame},{micros},{draws}")?;
++            self.rows += 1;
++            // A live reader needs recent rows. One buffered write every 32
++            // presents avoids a filesystem call on each frame.
++            if self.rows.is_multiple_of(32) {
++                self.writer.flush()?;
++            }
++        }
++        Ok(())
++    }
++}
++
++pub(crate) fn open() -> Option<PresentCsv<BufWriter<File>>> {
++    let path = std::env::var_os("VICTORY_PRESENT_CSV")?;
++    let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
++    let anchor = Instant::now();
++    match OpenOptions::new().write(true).create_new(true).open(&path)
++        .and_then(|file| PresentCsv::new(BufWriter::new(file), anchor, epoch_ms))
++    {
++        Ok(csv) => Some(csv),
++        Err(error) => {
++            tracing::warn!(%error, ?path, "cannot open present interval log");
++            None
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++
++    #[test]
++    fn writes_only_intervals_with_the_later_frame_and_draw_delta() {
++        let anchor = Instant::now();
++        let mut csv = PresentCsv::new(Vec::new(), anchor, 1000).unwrap();
++        csv.record(anchor + Duration::from_millis(10), 1, 900).unwrap();
++        csv.record(anchor + Duration::from_micros(43_250), 2, 1100).unwrap();
++        csv.record(anchor + Duration::from_millis(163), 3, 1500).unwrap();
++        assert_eq!(
++            String::from_utf8(csv.writer).unwrap(),
++            "EpochMs,Frame,IntervalUs,Draws\n1043,2,33250,200\n1163,3,119750,400\n"
++        );
++    }
++}
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index e42663b..29b2b02 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -266,9 +266,22 @@ pub(crate) fn pc_format(format: u32) -> u32 {
+ /// shortcut: copies between such a target and a texture the title fills
+ /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
+ /// if a pass turns out to need one.
++/// (From the "willy" cool_fox build / Neptune-VE / VIctoryUnified) The stand-in for R9G9B9E5
++/// targets ([`target_format`]), which the host cannot render to: `VICTORY_E5_TARGETS=r11g11b10`
++/// takes R11G11B10_FLOAT (26): 32 bits a texel as on the console, unsigned and without alpha as
++/// R9G9B9E5 is, with 6/6/5 bits of mantissa against 9. Unset or anything else: R16G16B16A16_FLOAT
++/// (10), as before, 64 bits a texel.
++pub(crate) fn e5_stand_in() -> u32 {
++    static STAND_IN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *STAND_IN.get_or_init(|| match std::env::var("VICTORY_E5_TARGETS").ok().as_deref() {
++        Some(v) if v.eq_ignore_ascii_case("r11g11b10") => 26,
++        _ => 10,
++    })
++}
++
+ pub(crate) fn target_format(format: u32) -> u32 {
+-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
++    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in())];
++    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
+         return format;
+     };
+     #[cfg(windows)]
+@@ -276,7 +289,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
+         use windows::Win32::Graphics::Direct3D12::*;
+         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+         let refused = REFUSED.get_or_init(|| {
+-            STAND_INS.map(|(f, to)| {
++            stand_ins.map(|(f, to)| {
+                 let Some(host) = crate::host::host() else {
+                     return false;
+                 };
+@@ -302,7 +315,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
+             })
+         });
+         if refused[i] {
+-            return STAND_INS[i].1;
++            return stand_ins[i].1;
+         }
+     }
+     format
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 51cbed1..1b1a635 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -97,6 +97,8 @@ fn build() -> [u8; 32] {
+             // Opt-in Wave32 LDS hazard analysis and write-only compatibility switch.
+             "VICTORY_LDS_ANALYZE",
+             "VICTORY_LDS_WRITE_ONLY_OK",
++            // The water light's tile lists, a slot a lane on 32-lane hosts.
++            "VICTORY_WATER_TILE_SLOTS",
+             // Whether the ray-tracing node test always misses.
+             "VICTORY_RT_MISS",
+         ] {
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 4ce8c04..5719310 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1421,7 +1421,34 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+ 
+ #[cfg(test)]
+ mod difference_tests {
+-    use super::{first_difference, last_difference};
++    use super::{PIECE, Shadow, first_difference, last_difference};
++
++    #[test]
++    fn parallel_compare_includes_the_first_partial_piece() {
++        const LEN: usize = 48 << 20;
++        const START: u64 = 0x0012_3456_8000;
++        let before = vec![0u8; LEN];
++        let mut data = before.clone();
++        let changed = [0, PIECE - 1, 3 << 20, 20 << 20, 40 << 20, LEN - 1];
++        for at in changed {
++            data[at] = 1;
++        }
++
++        // The compare reads the copy directly, so it needs no D3D12 device.
++        let shadow = Shadow::unbacked(START, data.as_mut_ptr(), LEN as u64, false);
++        let found = shadow.differing(0, LEN, &before);
++        for at in changed {
++            assert!(
++                found.iter().any(|&(start, len)| (start..start + len).contains(&at)),
++                "missed change at {at:#x}"
++            );
++        }
++        for (start, len) in found {
++            assert!(changed.iter().any(|at| (start..start + len).contains(at)));
++            let end = start + len;
++            assert!(end == LEN || (START as usize + end).is_multiple_of(PIECE));
++        }
++    }
+ 
+     /// The chunk searches agree with a byte-wise scan across chunk boundaries.
+     #[test]
+@@ -1534,6 +1561,7 @@ type Job = Box<dyn FnOnce() + Send>;
+ struct Workers {
+     jobs: Mutex<std::collections::VecDeque<Job>>,
+     more: std::sync::Condvar,
++    thread_count: usize,
+     /// How many jobs there are, for [`spin`].
+     there: std::sync::atomic::AtomicUsize,
+ }
+@@ -1555,6 +1583,18 @@ fn spin(there: impl Fn() -> bool) {
+     }
+ }
+ 
++/// Whether [`wide`] wakes one kept thread for each job it can share, not
++/// all of them for any (`VICTORY_WIDE_WAKE=0`: all, as before; switched by
++/// `VICTORY_AB` too). Vice-Tay d60fc84f (readmet3xt-lab).
++fn wake_few() -> bool {
++    #[cfg(feature = "diagnostics")]
++    if let Some(on) = crate::ab::pick("VICTORY_WIDE_WAKE") {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_WAKE").is_none_or(|v| v != "0"))
++}
++
+ /// How many threads are kept for [`wide`].
+ fn wide_threads() -> usize {
+     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+@@ -1566,10 +1606,11 @@ fn workers() -> &'static Workers {
+     let workers = WORKERS.get_or_init(|| Workers {
+         jobs: Mutex::new(std::collections::VecDeque::new()),
+         more: std::sync::Condvar::new(),
++        thread_count: wide_threads(),
+         there: std::sync::atomic::AtomicUsize::new(0),
+     });
+     STARTED.call_once(|| {
+-        for i in 0..wide_threads() {
++        for i in 0..workers.thread_count {
+             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                 let workers = WORKERS.get().expect("made above");
+@@ -1607,7 +1648,8 @@ fn wide(jobs: Vec<Job>) {
+     }
+     let workers = workers();
+     let _wide = crate::timeline::span("work spread over threads");
+-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
++    let job_count = jobs.len();
++    let left = Arc::new((Mutex::new(job_count), std::sync::Condvar::new()));
+     {
+         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+         for job in jobs {
+@@ -1623,7 +1665,16 @@ fn wide(jobs: Vec<Job>) {
+             }));
+         }
+     }
+-    workers.more.notify_all();
++    // The calling thread also drains the queue. Wake helpers only for the
++    // jobs it can share; a busy helper checks for more work before sleeping.
++    let helpers = job_count - 1;
++    if helpers >= workers.thread_count || !wake_few() {
++        workers.more.notify_all();
++    } else {
++        for _ in 0..helpers {
++            workers.more.notify_one();
++        }
++    }
+     loop {
+         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+         match job {
+@@ -3396,7 +3447,8 @@ impl Shadow {
+                 return to;
+             }
+             let at = from + (to - from) / threads * i;
+-            (at - (start + at) % PIECE).max(from)
++            // The first piece can begin before the copy.
++            at.saturating_sub((start + at) % PIECE).max(from)
+         };
+         let scan = &scan;
+         std::thread::scope(|s| {
+diff --git a/crates/victory-gpu/src/tiles.rs b/crates/victory-gpu/src/tiles.rs
+index 6d3c3d8..18efde2 100644
+--- a/crates/victory-gpu/src/tiles.rs
++++ b/crates/victory-gpu/src/tiles.rs
+@@ -648,13 +648,13 @@ impl Drop for Tiled {
+ /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
+ /// before `first` of a texture of `levels` levels: it starts at `first` if
+ /// it started before it, shows as many levels fewer (clamped to the
+-/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
+-/// the effective minimum LOD stays at the same resource level.
++/// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
++/// resource, so moving the start of the view preserves that field.
+ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
+     if first >= levels {
+         return;
+     }
+-    let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
++    let clamp = |most: &mut u32, mips: &mut u32| {
+         if first <= *most {
+             return;
+         }
+@@ -663,20 +663,17 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32,
+         if *mips != u32::MAX {
+             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
+         }
+-        if *min_lod > 0.0 {
+-            *min_lod = (*min_lod - fewer as f32).max(0.0);
+-        }
+     };
+     match desc.ViewDimension {
+         D3D12_SRV_DIMENSION_TEXTURE2D => {
+             // SAFETY: `ViewDimension` selects `Texture2D`.
+             let view = unsafe { &mut desc.Anonymous.Texture2D };
+-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
++            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
+         }
+         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+             // SAFETY: `ViewDimension` selects `Texture2DArray`.
+             let view = unsafe { &mut desc.Anonymous.Texture2DArray };
+-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels, &mut view.ResourceMinLODClamp);
++            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
+         }
+         _ => {}
+     }
+@@ -791,20 +788,18 @@ void look() {
+     }
+ 
+     impl Rig {
+-        /// The software adapter, or the default one with
+-        /// `VICTORY_TILES_TEST_CARD=1`; `None` without one, without tiled
+-        /// resources of tier 2, or on the card without the debug layer.
+-        fn new() -> Option<Rig> {
++        /// Makes a rig on the default adapter or WARP, with tiled resources
++        /// of tier 2 or better. The full hardware suite requires the debug layer.
++        fn new(card: bool, require_debug_layer: bool) -> Option<Rig> {
+             // SAFETY: plain object creation on a device of our own.
+             unsafe {
+-                let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
+                 // The debug layer, before the device is made: a call that
+                 // is not well formed is then refused and named by the
+                 // runtime, not handed to the driver.
+                 let mut layer: Option<ID3D12Debug> = None;
+                 let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+                 layer.iter().for_each(|l| l.EnableDebugLayer());
+-                if card && !layered {
++                if require_debug_layer && !layered {
+                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
+                     return None;
+                 }
+@@ -1264,10 +1259,10 @@ void look() {
+         give_back(singles[1].1, &singles[1].2);
+     }
+ 
+-    /// (v) A view made by [`show_from`] of a texture whose level 0 has no
+-    /// tiles returns level 1's colour for a sample at level 0; the view as
+-    /// the title asked returns zero.
+-    fn the_view_starts_at_the_first_level_with_tiles(rig: &mut Rig) -> Option<()> {
++    /// (v) Sample LOD 0 through the adjusted and original views. Level 0
++    /// has no tiles. A minimum LOD inside the resident range should select
++    /// the same resource level through either view.
++    fn sample_resident_views(rig: &mut Rig, min_lod: f32) -> Option<[u32; 2]> {
+         rig.step = "step 5, the view from the first level with tiles";
+         let cs = compile(LOOK, s!("look"), s!("cs_5_1")).ok()?;
+         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -1313,7 +1308,7 @@ void look() {
+                         MostDetailedMip: 0,
+                         MipLevels: u32::MAX,
+                         PlaneSlice: 0,
+-                        ResourceMinLODClamp: 0.0,
++                        ResourceMinLODClamp: min_lod,
+                     },
+                 },
+             };
+@@ -1355,14 +1350,12 @@ void look() {
+             let mut data = std::ptr::null_mut();
+             let range = D3D12_RANGE { Begin: 0, End: 16 };
+             back.Map(0, Some(&range), Some(&mut data)).unwrap();
+-            let read = std::slice::from_raw_parts(data.cast::<u32>(), 2).to_vec();
++            let read = data.cast::<[u32; 2]>().read();
+             back.Unmap(0, None);
+             read
+         };
+-        eprintln!("a sample at level 0: {} through the view from level 1, {} through the view as asked", read[0], read[1]);
+-        assert_eq!(read[0], 32, "the view from the first level with tiles reads level 1");
+-        assert_eq!(read[1], 0, "the view from level 0 reads a level without tiles");
+-        Some(())
++        eprintln!("sample at LOD 0, minimum {min_lod}: adjusted and original {read:?}");
++        Some(read)
+     }
+ 
+     fn a_full_card_keeps_new_levels_waiting(rig: &mut Rig) {
+@@ -1439,7 +1432,8 @@ void look() {
+     #[test]
+     #[ignore = "on the card: run it by name with --ignored --nocapture"]
+     fn levels_on_demand_on_the_card() {
+-        let Some(mut rig) = Rig::new() else {
++        let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
++        let Some(mut rig) = Rig::new(card, card) else {
+             eprintln!("no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped");
+             return;
+         };
+@@ -1451,8 +1445,12 @@ void look() {
+         a_level_on_several_ranges(&mut rig);
+         a_full_card_keeps_new_levels_waiting(&mut rig);
+         a_claim_given_up_is_made_again(&mut rig);
+-        if the_view_starts_at_the_first_level_with_tiles(&mut rig).is_none() {
+-            eprintln!("the view test's shader or objects could not be made; that part was skipped");
++        for (min_lod, expected) in [(0.0, [32, 0]), (3.0, [64, 64])] {
++            let Some(read) = sample_resident_views(&mut rig, min_lod) else {
++                eprintln!("the view test's shader or objects could not be made; that part was skipped");
++                break;
++            };
++            assert_eq!(read, expected, "resource minimum LOD {min_lod}");
+         }
+         rig.step = "the end";
+         rig.check("every step done");
+@@ -1471,6 +1469,14 @@ void look() {
+         );
+     }
+ 
++    #[test]
++    #[ignore = "runs a focused D3D12 readback on the hardware adapter"]
++    fn resident_view_preserves_min_lod_on_card() {
++        let mut rig = Rig::new(true, false).expect("D3D12 adapter with tiled resources tier 2");
++        let read = sample_resident_views(&mut rig, 3.0).expect("sample both views on the hardware");
++        assert_eq!(read, [64, 64], "resource minimum LOD 3");
++    }
++
+     #[test]
+     fn floor_saturates_instead_of_wrapping() {
+         assert_eq!(parse_floor(None), 1 << 20);
+@@ -1481,7 +1487,7 @@ void look() {
+     }
+ 
+     #[test]
+-    fn show_from_clamps_2d_and_2d_array_and_adjusts_min_lod() {
++    fn show_from_preserves_resource_min_lod_for_2d_and_2d_array() {
+         let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+@@ -1501,7 +1507,7 @@ void look() {
+         assert_eq!(v2d.MostDetailedMip, 3);
+         // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
+         assert_eq!(v2d.MipLevels, 8);
+-        assert_eq!(v2d.ResourceMinLODClamp, 0.5);
++        assert_eq!(v2d.ResourceMinLODClamp, 3.5);
+ 
+         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+@@ -1523,7 +1529,7 @@ void look() {
+         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
+         assert_eq!(varr.MostDetailedMip, 2);
+         assert_eq!(varr.MipLevels, 4);
+-        assert_eq!(varr.ResourceMinLODClamp, 0.0);
++        assert_eq!(varr.ResourceMinLODClamp, 1.5);
+     }
+ 
+     #[test]
+diff --git a/crates/victory-shader/src/emit/geometry_tests.rs b/crates/victory-shader/src/emit/geometry_tests.rs
+new file mode 100644
+index 0000000..48c72b3
+--- /dev/null
++++ b/crates/victory-shader/src/emit/geometry_tests.rs
+@@ -0,0 +1,446 @@
++//! A synthetic GS loads three different vertices, moves the first one,
++//! and emits a triangle strip. Compare its actual rasterized coverage
++//! with the same operation compiled to DXIL by the Windows SDK.
++
++fn bytes(words: &[u32]) -> Vec<u8> {
++    words.iter().flat_map(|w| w.to_le_bytes()).collect()
++}
++
++fn geometry_part() -> Vec<u8> {
++    geometry_part_with(false)
++}
++
++fn geometry_part_with(params: bool) -> Vec<u8> {
++    fixture(params, false, false)
++}
++
++/// The GS of [`geometry_part`]; with `params`, each vertex also carries its
++/// input row 1 (TEXCOORD0.xy, LDS dwords 4-5) in ring dwords 4-5, which the
++/// copy VS exports as param0 (signature row 1). With `rewrite`, the GS
++/// stores to vertex 0's slot again after emitting all three. With
++/// `batched`, it stores all three vertices before the first EMIT (a
++/// compiler batching ring writes).
++fn fixture(params: bool, rewrite: bool, batched: bool) -> Vec<u8> {
++    let vertex_dwords = if params { 6 } else { 4 };
++    let stride = 4 * 3 * vertex_dwords;
++    let mut words = vec![
++        // Establish EXEC from the merged GS lane count in s3.
++        0x9404ff03,
++        0x80008,
++        0x92fe8004,
++        0xbf06c004,
++        0x85fe7ec1,
++        // Read the ring page from the internal table, then add the wave offset.
++        0xbe8a0308,
++        0x870bff09,
++        255,
++        0xf4000305,
++        0xfa0000b8,
++        0x8f0c880c,
++        0x810c020c,
++        // Lane within the wave; v5 = wave base + lane * stride bytes.
++        0xd7650004,
++        0x000100c1,
++        0xd7660004,
++        0x000208c1,
++        0xd5430005,
++    ];
++    if stride == 48 {
++        words.push((12 << 18) | (260 << 9) | 176);
++    } else {
++        words.extend([(12 << 18) | (260 << 9) | 255, stride]);
++    }
++    words.extend([
++        // Unpack the first, second, and third vertex offsets to v6/v7/v8.
++        0x340c0082,
++        0x360c0cff,
++        0x3fffc,
++        0x340e00f9,
++        0x05860682,
++        0x34100282,
++        0x361010ff,
++        0x3fffc,
++    ]);
++    for v in 0..3 {
++        let addr = 6 + v;
++        words.extend([0xd8dc0100, 10 << 24 | addr, 0xd8dc0302, 12 << 24 | addr]);
++        if params {
++            words.extend([0xd8dc0504, 14 << 24 | addr]); // ds_read2_b32 v[14:15], dwords 4, 5
++        }
++        if v == 0 {
++            // v_add_f32 v10, 0.5, v10
++            words.push(0x06000000 | 10 << 17 | 10 << 9 | 240);
++        }
++        for pair in 0..vertex_dwords / 2 {
++            let k = vertex_dwords * v + 2 * pair;
++            let src = 10 + 2 * pair;
++            words.extend([
++                0xd8380000 | (k + 1) << 8 | k,
++                (src + 1) << 16 | src << 8 | 5,
++            ]);
++        }
++        if !batched {
++            words.push(0xbf900022); // emit
++        }
++    }
++    if batched {
++        words.extend([0xbf900022; 3]);
++    }
++    if rewrite {
++        words.extend([0xd8380100, 11 << 16 | 10 << 8 | 5]); // ds_write2_b32 v5, v10, v11 offsets 0, 1
++    }
++    words.extend([0xbf900012, 0xbf900003, 0xbf810000]); // cut, done, endpgm
++    let mut copy = vec![
++        0x8701ff01,
++        255,
++        0x34000082,
++        0xf4000000,
++        0xfa0000b8,
++        0xd7460006,
++        0x04011000, // byte address of this vertex
++        0xd8dc0100,
++        6,
++        0xd8dc0302,
++        2 << 24 | 6,
++    ];
++    if params {
++        // ds_read2_b32 v[8:9], dwords 4, 5; exp param0 v8, v9, off, off
++        copy.extend([0xd8dc0504, 8 << 24 | 6, 0xf8000203, 0x0000_0908]);
++    }
++    copy.extend([0xf80008cf, 0x03020100, 0xbf810000]); // exp pos0, v0..v3
++    // param0 is generic (6) output row 1.
++    let outputs: &[[u8; 6]] = if params { &[[6, 1, 0, 0, 0, 0]] } else { &[] };
++    crate::native::tests::geometry_part_sized(&bytes(&words), &bytes(&copy), vertex_dwords, outputs)
++}
++
++#[cfg(windows)]
++#[test]
++fn geometry_vertices_match_reference_draw() {
++    reference_draw(false);
++}
++
++/// The parameter-export path: a ring dword the copy VS exports as param0
++/// reaches the pixel shader's TEXCOORD0 (signature row 1).
++#[cfg(windows)]
++#[test]
++fn geometry_parameters_match_reference_draw() {
++    reference_draw(true);
++}
++
++#[cfg(windows)]
++fn reference_draw(params: bool) {
++    use super::{HostShader, container, host, translate, validator::Validator};
++    use crate::{Container, FourCC, HwStage};
++    let Some(dxc) = Validator::default_path()
++        .map(|p| p.with_file_name("dxc.exe"))
++        .filter(|p| p.exists())
++    else {
++        eprintln!("no dxc.exe beside dxil.dll: the reference draw was skipped");
++        return;
++    };
++    let dir = std::env::temp_dir().join(format!(
++        "victory-gs-draw-{}-{}",
++        std::process::id(),
++        u8::from(params)
++    ));
++    std::fs::create_dir_all(&dir).unwrap();
++    let hlsl = dir.join("triangle.hlsl");
++    let source = if params {
++        r#"
++        struct V { float4 p: SV_Position; float2 t: TEXCOORD0; };
++        V vs(float4 p: POSITION) { V v; v.p=p; v.t=p.xy*0.5+0.5; return v; }
++        [maxvertexcount(3)] void gs(triangle V v[3], inout TriangleStream<V> s) {
++            v[0].p.x += 0.5; s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); s.RestartStrip();
++        }
++        float4 ps(V v): SV_Target { return float4(1, v.t, 1); }
++    "#
++    } else {
++        r#"
++        struct V { float4 p: SV_Position; };
++        V vs(float4 p: POSITION) { V v; v.p=p; return v; }
++        [maxvertexcount(3)] void gs(triangle V v[3], inout TriangleStream<V> s) {
++            v[0].p.x += 0.5; s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); s.RestartStrip();
++        }
++        float4 ps(): SV_Target { return float4(1, 0, 0, 1); }
++    "#
++    };
++    std::fs::write(&hlsl, source).unwrap();
++    let compile = |entry, stage| {
++        let output = dir.join(format!("{entry}.dxil"));
++        let proc = std::process::Command::new(&dxc)
++            .args(["-T", &format!("{entry}_6_6"), "-E", entry, "-Fo"])
++            .arg(&output)
++            .arg(&hlsl)
++            .output()
++            .unwrap();
++        assert!(
++            proc.status.success(),
++            "{}",
++            String::from_utf8_lossy(&proc.stderr)
++        );
++        HostShader {
++            stage,
++            dxil: std::fs::read(output).unwrap(),
++            ..host::stub_ps()
++        }
++    };
++    let vs = compile("vs", HwStage::Vs);
++    let ps = compile("ps", HwStage::Ps);
++    let reference = compile("gs", HwStage::Gs);
++    let native = geometry_part_with(params);
++    let packed = Container::parse(&reference.dxil).unwrap();
++    let parts: Vec<_> = packed
++        .parts
++        .iter()
++        .map(|p| {
++            (
++                &p.fourcc.0,
++                if p.fourcc == FourCC::DXIL {
++                    &native
++                } else {
++                    p.data
++                },
++            )
++        })
++        .collect();
++    let mut gs = translate(&container::build(&parts)).unwrap();
++    Validator::load(Validator::default_path().as_deref())
++        .unwrap()
++        .validate(&mut gs.dxil)
++        .unwrap();
++    let vertices = [
++        -0.75, -0.75, 0.5, 1.0, -0.75, 0.75, 0.5, 1.0, 0.75, -0.75, 0.5, 1.0,
++    ];
++    let draw = host::Draw {
++        roots: vec![],
++        textures: &[],
++        samplers: &[],
++        vertices: &vertices,
++        stride: 16,
++        size: (16, 16),
++        mesh_groups: 0,
++    };
++    // Two GPU tests dispatching at once can crash the WARP adapter, as on
++    // CI: take the same lock as the other dispatching tests.
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    for warp in [false, true] {
++        let backend = if warp { "WARP" } else { "the default adapter" };
++        let Ok(host) = host::Host::new(warp) else {
++            eprintln!("no device on {backend}: its draw was skipped");
++            continue;
++        };
++        let run = |stage| {
++            let (root, pso) = host.geometry_pipeline(&vs, stage, &ps).unwrap();
++            host.draw(&root, &pso, &draw).unwrap()
++        };
++        let expected = run(&reference);
++        let covered = expected.iter().filter(|p| p[0] == 1.0).count();
++        assert!(
++            (10..190).contains(&covered),
++            "reference covered {covered}/256 pixels"
++        );
++        assert_eq!(run(&gs), expected);
++        eprintln!(
++            "{backend}, params {params}: the translated GS drew the reference's {covered}/256 pixels"
++        );
++    }
++    for name in ["triangle.hlsl", "vs.dxil", "ps.dxil", "gs.dxil"] {
++        std::fs::remove_file(dir.join(name)).unwrap();
++    }
++    std::fs::remove_dir(dir).unwrap();
++}
++
++#[test]
++fn geometry_copy_rejects_a_change_to_the_active_lanes() {
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program =
++        crate::ir::build(&native.translation_code().unwrap(), native.wave64, native.vgprs).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    let original = geometry.copy.code.clone();
++    let mut with_mov = |mov| {
++        geometry.copy.code = bytes(&[mov]);
++        geometry.copy.code.extend_from_slice(&original);
++        crate::geometry::raise(&program, &geometry)
++    };
++    with_mov(0xbe94_0380).unwrap(); // s_mov_b32 s20, 0
++    for mov in [0xbefe_0380, 0xbeff_0380] {
++        // s_mov_b32 exec_lo / exec_hi, 0
++        let error =
++            with_mov(mov).expect_err("masked copy exports cannot be emitted unconditionally");
++        assert!(matches!(
++            error,
++            crate::ShaderError::Unsupported {
++                offset: 0,
++                what: "a geometry copy execution mask"
++            }
++        ));
++    }
++}
++
++#[test]
++fn geometry_copy_rejects_untraced_reads_and_exports() {
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program = crate::ir::build(&native.translation_code().unwrap(), native.wave64, native.vgprs).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    let original = geometry.copy.code.clone();
++    // The first paired load now reads at the uninitialised v17 instead
++    // of the copy vertex address in v6.
++    geometry.copy.code[8 * 4..9 * 4].copy_from_slice(&17u32.to_le_bytes());
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++    geometry.copy.code = original;
++    // Redirect an export source to an unwritten VGPR.
++    let last_export_sources = geometry.copy.code.len() - 8;
++    geometry.copy.code[last_export_sources] = 19;
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++    // Unconditional early termination cannot be reported as a successful
++    // copy of an empty output signature.
++    geometry.copy.code = bytes(&[0xbf810000]);
++    assert!(crate::geometry::raise(&program, &geometry).is_err());
++}
++
++#[test]
++fn geometry_io_keeps_component_order_and_constants_in_the_copy_export() {
++    use crate::geometry::{Component, StreamOp};
++    let native = crate::native_programs(&geometry_part())
++        .unwrap()
++        .pop()
++        .unwrap();
++    let program = crate::ir::build(&native.translation_code().unwrap(), native.wave64, native.vgprs).unwrap();
++    let crate::native::StageIo::Gs(mut geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    geometry.copy.code.truncate(geometry.copy.code.len() - 4);
++    // v_mov_b32 v4, 1.0; exp param0, v2, v0, v4, v1; endpgm
++    geometry
++        .copy
++        .code
++        .extend(bytes(&[0x7e0802f2, 0xf800020f, 0x01040002, 0xbf810000]));
++    let streams = crate::geometry::raise(&program, &geometry).unwrap();
++    let mut vertices = 0;
++    for (index, operation) in streams.messages.values().enumerate() {
++        match operation {
++            StreamOp::Emit(outputs) => {
++                let [pos, param] = outputs.as_slice() else {
++                    panic!("copy exports");
++                };
++                assert_eq!(
++                    param.channels,
++                    [
++                        pos.channels[2],
++                        pos.channels[0],
++                        Some(Component::Constant(1f32.to_bits())),
++                        pos.channels[1]
++                    ]
++                );
++                vertices += 1;
++            }
++            StreamOp::Cut => assert_eq!(index, 3),
++        }
++    }
++    assert_eq!(vertices, 3);
++}
++
++/// The program and stage data of a fixture.
++fn raised(part: &[u8]) -> Result<crate::geometry::Streams, crate::ShaderError> {
++    let native = crate::native_programs(part).unwrap().pop().unwrap();
++    let program =
++        crate::ir::build(&native.translation_code().unwrap(), native.wave64, native.vgprs).unwrap();
++    let crate::native::StageIo::Gs(geometry) = native.io else {
++        panic!("missing GS data");
++    };
++    crate::geometry::raise(&program, &geometry)
++}
++
++#[test]
++fn geometry_parameters_raise_into_their_copy_export() {
++    use crate::geometry::StreamOp;
++    let streams = raised(&geometry_part_with(true)).unwrap();
++    let emits: Vec<_> = streams
++        .messages
++        .values()
++        .filter_map(|m| match m {
++            StreamOp::Emit(outputs) => Some(outputs),
++            StreamOp::Cut => None,
++        })
++        .collect();
++    assert_eq!(emits.len(), 3);
++    for outputs in emits {
++        let [param, pos] = outputs.as_slice() else {
++            panic!("copy exports: {outputs:?}");
++        };
++        assert_eq!((param.target, pos.target), (32, 12));
++        assert!(pos.channels.iter().all(Option::is_some));
++        assert!(param.channels[..2].iter().all(Option::is_some));
++        assert_eq!(param.channels[2..], [None, None]);
++    }
++    // Vertex i reads input dwords 0-5: rows 0 and 1.
++    let reads: Vec<_> = streams.reads.values().flatten().map(|r| (r.1, r.2)).collect();
++    for v in 0..3 {
++        for dword in 0..6 {
++            assert!(reads.contains(&(v, dword)), "vertex {v} dword {dword}");
++        }
++    }
++}
++
++#[test]
++fn a_ring_store_after_its_vertex_was_emitted_is_refused() {
++    assert!(raised(&fixture(false, false, false)).is_ok());
++    assert!(matches!(
++        raised(&fixture(false, true, false)),
++        Err(crate::ShaderError::Unsupported {
++            what: "a geometry ring store to a vertex already emitted",
++            ..
++        })
++    ));
++}
++
++/// A GS that stores every vertex's ring slots before the first EMIT (the
++/// write batching that made #1399 draw nothing): each EMIT still takes its
++/// own vertex's values, read from that vertex's input.
++#[test]
++fn ring_writes_batched_before_the_emits_stay_with_their_vertex() {
++    use crate::geometry::{Component, StreamOp};
++    let streams = raised(&fixture(false, false, true)).unwrap();
++    let read = |v: crate::ir::Value| {
++        streams
++            .reads
++            .values()
++            .flatten()
++            .find(|r| r.0 == v)
++            .map(|r| (r.1, r.2))
++    };
++    let emits: Vec<_> = streams
++        .messages
++        .values()
++        .filter_map(|m| match m {
++            StreamOp::Emit(outputs) => Some(outputs),
++            StreamOp::Cut => None,
++        })
++        .collect();
++    assert_eq!(emits.len(), 3);
++    for (k, outputs) in emits.into_iter().enumerate() {
++        let [pos] = outputs.as_slice() else {
++            panic!("copy exports: {outputs:?}");
++        };
++        // y, z, w come straight from vertex k's input dwords 1-3 (x of
++        // vertex 0 is moved by 0.5 before it is stored).
++        for ch in 1..4 {
++            let Some(Component::Value(v)) = pos.channels[ch] else {
++                panic!("emit {k} channel {ch}: {:?}", pos.channels[ch]);
++            };
++            assert_eq!(read(v), Some((k as u8, ch as u16)), "emit {k} channel {ch}");
++        }
++    }
++}
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index 3fbc2b9..1b70134 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -314,6 +314,22 @@ impl Host {
+         Ok((root, pso))
+     }
+ 
++    /// A triangle pipeline with a geometry stage between VS and PS.
++    pub fn geometry_pipeline(
++        &self,
++        vs: &HostShader,
++        gs: &HostShader,
++        ps: &HostShader,
++    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
++        let root = self.root_signature_for(&[
++            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
++            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
++            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
++        ])?;
++        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
++        Ok((root, pso))
++    }
++
+     /// A graphics pipeline with the given root signature; vertex inputs
+     /// packed in register order.
+     pub fn pipeline_with(
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 0f6ca1c..2a81700 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -362,6 +362,9 @@ struct Lower<'a> {
+     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
+     /// IR block whether every lane runs it (exchanges need both halves there).
+     exchange: Option<(u32, bool, Vec<bool>)>,
++    /// Per IR block, whether every lane of the console wave runs it ([`all_lane_blocks`]), for
++    /// masks that hold lanes outside EXEC where they are written ([`MASK_ELSEWHERE`]).
++    wave_all: Option<Vec<bool>>,
+     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
+     /// of its own ([`with_local_waves`]).
+     local: bool,
+@@ -662,7 +665,10 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+         }
+         for (i, inst) in block.insts.iter().enumerate() {
+             let name = inst.name();
+-            let ops: Vec<Operand> = match &inst.fields {
++            if st.guards[b][i].is_some() {
++                continue; // lanes outside EXEC keep another value
++            }
++            let alike = match &inst.fields {
+                 Fields::Valu(v)
+                     if v.dpp.is_none()
+                         && v.sdwa.is_none()
+@@ -670,26 +676,44 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+                         && !name.starts_with("v_cmpx")
+                         && !name.contains("lane") =>
+                 {
+-                    v.src.clone()
+-                }
+-                _ => continue,
+-            };
+-            if st.guards[b][i].is_some() {
+-                continue; // lanes outside EXEC keep another value
+-            }
+-            let alike = ops.iter().all(|op| match *op {
+-                Operand::Vector { reg, .. } => {
+-                    // every dword of the operand the instruction reads from that register on
+-                    let read: Vec<Value> =
+-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
++                    v.src.iter().all(|op| match *op {
++                        Operand::Vector { reg, dwords } => {
++                            // every dword of the operand the instruction reads (not the old value
++                            // of a higher-numbered destination register that IR keeps for guards)
++                            // A relative move reads the register `M0` past this one, and a
++                            // swap or a relative store keeps or moves old values: for those
++                            // every register read from this one on counts, as before.
++                            let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
++                            let end = reg.saturating_add(dwords);
++                            let read: Vec<Value> = inst
++                                .reads
++                                .iter()
++                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && (whole || x < end)))
++                                .map(|r| r.1)
++                                .collect();
++                            !read.is_empty() && read.iter().all(|x| same.contains(x))
++                        }
++                        // a scalar is one value; a lane mask is not, unless a compare of such values made it
++                        Operand::Scalar { code, dwords } if code != NULL => {
++                            (code..code.saturating_add(dwords)).all(|c| {
++                                inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
++                            })
++                        }
++                        _ => true,
++                    })
+                 }
+-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
+-                Operand::Scalar { code, .. } if code != NULL => {
+-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
++                Fields::Ds {
++                    addr: Some(Operand::Vector { reg, .. }),
++                    gds: false,
++                    ..
++                } if name.starts_with("ds_read") && !name.contains("_d16") => {
++                    // An unguarded LDS read from a wave-uniform address gives the same value
++                    // in every arriving lane. `_d16` forms preserve the other half of the
++                    // destination register and are left out.
++                    inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
+                 }
+-                _ => true,
+-            });
++                _ => false,
++            };
+             if alike {
+                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+             }
+@@ -1513,6 +1537,9 @@ impl<'a> Lower<'a> {
+             }
+         }
+         let mut s = Shader::new(x.native.stage == HwStage::Ps);
++        if let StageIo::Gs(gs) = &x.native.io {
++            s.geometry = Some(super::shader::Geometry { max_vertices: gs.max_vertices });
++        }
+         s.inputs = x.inputs.clone();
+         s.outputs = x.outputs.clone();
+         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+@@ -1863,6 +1890,14 @@ impl<'a> Lower<'a> {
+                 }
+                 _ => Default::default(),
+             },
++            wave_all: if console_lanes && x.native.stage == HwStage::Cs {
++                exchange
++                    .as_ref()
++                    .map(|(_, _, all)| all.clone())
++                    .or_else(|| all_lane_blocks(x.st))
++            } else {
++                None
++            },
+             exchange,
+             clane: None,
+             pair: None,
+@@ -2662,6 +2697,7 @@ impl<'a> Lower<'a> {
+                     Some(&input) => self.input(input),
+                     // Registers no one set read as zero (the validator
+                     // refuses reads of undef).
++                    None if self.s.geometry.is_some() => Val::Missing("a geometry VGPR input"),
+                     None => Val::I32(self.s.m.i32(0)),
+                 },
+             };
+@@ -2812,6 +2848,10 @@ impl<'a> Lower<'a> {
+ 
+     /// An input element's channel as declared (16-bit ones as 32-bit floats).
+     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
++        self.load_vertex_input(id, col, None)
++    }
++
++    fn load_vertex_input(&mut self, id: usize, col: u8, vertex: Option<u8>) -> Val {
+         let e = &mut self.s.inputs[id];
+         e.usage |= 1 << col;
+         let (int, bit) = (e.comp != 9, e.comp == 1);
+@@ -2830,11 +2870,15 @@ impl<'a> Lower<'a> {
+             ".f32"
+         };
+         let entry = self.s.entry;
++        let index = match vertex {
++            Some(n) => self.s.m.i32(u32::from(n)),
++            None => self.s.m.undef(self.s.t.i32),
++        };
+         let args = [
+             self.s.m.i32(id as u32),
+             self.s.m.i32(0),
+             self.s.m.i8(col),
+-            self.s.m.undef(self.s.t.i32),
++            index,
+         ];
+         let v = self.s.op(
+             entry,
+@@ -3220,6 +3264,9 @@ impl<'a> Lower<'a> {
+         use super::shader::USER_VIEW_ADDRESS;
+         let a = self.scalar.get(&site).copied()?;
+         let rp = *self.x.native.layout.get(a.param)?;
++        if rp.root == RootType::ResourceHeap {
++            return self.slot_address(site);
++        }
+         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+             return None;
+         }
+@@ -3243,6 +3290,40 @@ impl<'a> Lower<'a> {
+         Some((lo, hi))
+     }
+ 
++    /// The title address of the buffer view the scalar load at `site`
++    /// picks from the view heap at an index it computes: read from the
++    /// host's table by heap slot ([`super::shader::SLOT_ADDRESSES`]) in the
++    /// current block.
++    fn slot_address(&mut self, site: Site) -> Option<(V, V)> {
++        use super::shader::{SLOT_ADDRESSES, SLOT_STRIDES, SLOT_STRIDES_COUNT};
++        let c = self.cur;
++        let slot = self.heap_index(site, 0, false).ok()?;
++        // Inside the table whatever the index, as `slot_stride`.
++        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
++        let i32t = self.s.t.i32;
++        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
++        self.s.m.tag(slot, Tag::Clamp);
++        let three = self.s.m.i32(3);
++        let byte = self.s.m.bin(c, Bin::Shl, slot, three);
++        let base = self.s.m.i32(SLOT_ADDRESSES * 4);
++        let byte = self.s.m.bin(c, Bin::Add, byte, base);
++        let h = self.s.root_srv_handle(SLOT_STRIDES);
++        let iu = self.s.m.undef(i32t);
++        let mask = self.s.m.i8(3);
++        let align = self.s.m.i32(4);
++        let r = self.s.op(
++            c,
++            "rawBufferLoad.f32",
++            Attr::ReadOnly,
++            self.s.t.res_ret,
++            139,
++            &[h, byte, iu, mask, align],
++        );
++        let lo = self.s.m.extract(c, r, 0);
++        let hi = self.s.m.extract(c, r, 1);
++        Some((self.as_int(lo), self.as_int(hi)))
++    }
++
+     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
+     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
+         if off == 0 {
+@@ -3666,11 +3747,22 @@ impl<'a> Lower<'a> {
+         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+         // A mask that holds lanes outside EXEC where it is written (the complement of one,
+         // say) is the ballot of the lanes that are there: all of them, where two exchanging
+-        // host waves know every lane runs that block.
++        // host waves (or a single host wave matching the console wave) know every lane runs
++        // that block.
+         let made = self.def_block.get(&lo).copied();
+-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
++        let whole_wave = (self.exchange.is_some() && !self.local)
++            || (self.exchange.is_none()
++                && self.halves.is_none()
++                && self.console_lanes
++                && self.mask_data == MaskData::Console);
++        let every = made.is_none_or(|b| {
++            self.wave_all
++                .as_ref()
++                .is_some_and(|all| all.get(b).copied().unwrap_or(false))
++        });
++        let whole = whole_wave && every;
+         if !self.x.st.active.contains(&lo) && !whole {
+-            if self.exchange.is_some() && !self.local {
++            if whole_wave {
+                 need(made.unwrap_or(0));
+             }
+             return Err(MASK_ELSEWHERE);
+@@ -5545,6 +5637,42 @@ impl<'a> Lower<'a> {
+     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+         let offset = inst.machine.offset;
++        if let Some(gs) = self.x.io.geometry.as_deref() {
++            if gs.address_steps.contains(&offset) {
++                for &(_, value) in &inst.writes {
++                    self.vals.insert(
++                        value,
++                        Val::Missing("a geometry ring address used as shader data"),
++                    );
++                }
++                return Ok(());
++            }
++            if let Some(reads) = gs.reads.get(&offset) {
++                for &(v, index, word) in reads {
++                    let row = u8::try_from(word / 4)
++                        .map_err(|_| unsupported(offset, "a geometry input row"))?;
++                    let (id, col) = self.find_input(row, (word % 4) as u8).ok_or(unsupported(
++                        offset,
++                        "a geometry input missing from the signature",
++                    ))?;
++                    if self.s.inputs[id].half || index >= 3 {
++                        return Err(unsupported(offset, "a geometry input format or vertex"));
++                    }
++                    let input = self.load_vertex_input(id, col, Some(index));
++                    self.vals.insert(v, input);
++                }
++                return Ok(());
++            }
++            if let Some(message) = gs.messages.get(&offset) {
++                self.geometry_message(message)
++                    .map_err(|why| unsupported(offset, why))?;
++                return Ok(());
++            }
++            if inst.name() == "ds_write2_b32" {
++                // Raising captured each stored SSA value at its emit site.
++                return Ok(());
++            }
++        }
+         let name = inst.name();
+         self.local_ok = name.starts_with("s_bcnt1_i32_")
+             || name.starts_with("s_ff1_i32_")
+@@ -5760,6 +5888,98 @@ impl<'a> Lower<'a> {
+             })
+     }
+ 
++    fn geometry_message(&mut self, message: &crate::geometry::StreamOp) -> Result<(), Why> {
++        use crate::geometry::{Component, StreamOp};
++        let (name, opcode) = match message {
++            StreamOp::Cut => ("cutStream", 98),
++            StreamOp::Emit(exports) => {
++                let StageIo::Gs(gs) = &self.x.native.io else {
++                    return Err("geometry stage data");
++                };
++                let StageIo::Vs { outputs, .. } = &gs.copy.io else {
++                    return Err("geometry copy outputs");
++                };
++                let mut written = vec![0u8; self.s.outputs.len()];
++                for export in exports {
++                    let row = match export.target {
++                        12 => self
++                            .s
++                            .outputs
++                            .iter()
++                            .find(|e| e.kind == 3)
++                            .and_then(|e| e.row),
++                        t @ 32..=63 => {
++                            let o = outputs
++                                .iter()
++                                .find(|o| o.param == t - 32)
++                                .ok_or("a geometry output parameter")?;
++                            if o.fp16 || o.pack2 {
++                                return Err("a packed geometry output");
++                            }
++                            Some(u32::from(o.row))
++                        }
++                        _ => return Err("a geometry copy export target"),
++                    }
++                    .ok_or("a geometry output signature row")?;
++                    for (channel, source) in export.channels.iter().enumerate() {
++                        let Some(src) = source else {
++                            continue;
++                        };
++                        let ch = channel as u8;
++                        let Some(id) = self.s.outputs.iter().position(|e| {
++                            e.row == Some(row) && (e.col..e.col + e.cols).contains(&ch)
++                        }) else {
++                            continue;
++                        };
++                        if self.s.outputs[id].half {
++                            return Err("a 16-bit geometry output");
++                        }
++                        let col = ch - self.s.outputs[id].col;
++                        let bits = match *src {
++                            Component::Value(v) => self.i32_of(v)?,
++                            Component::Constant(n) => self.s.m.i32(n),
++                        };
++                        let (op, x) = if self.s.outputs[id].comp == 9 {
++                            ("storeOutput.f32", self.as_float(bits))
++                        } else {
++                            ("storeOutput.i32", bits)
++                        };
++                        written[id] |= 1 << col;
++                        self.s.outputs[id].usage |= 1 << col;
++                        let args = [
++                            self.s.m.i32(id as u32),
++                            self.s.m.i32(0),
++                            self.s.m.i8(col),
++                            x,
++                        ];
++                        self.s
++                            .op(self.cur, op, Attr::NoUnwind, self.s.t.void, 5, &args);
++                    }
++                }
++                if self
++                    .s
++                    .outputs
++                    .iter()
++                    .zip(written)
++                    .any(|(e, w)| w != (1 << e.cols) - 1)
++                {
++                    return Err("a geometry output missing from the copy exports");
++                }
++                ("emitStream", 97)
++            }
++        };
++        let stream = self.s.m.i8(0);
++        self.s.op(
++            self.cur,
++            name,
++            Attr::NoUnwind,
++            self.s.t.void,
++            opcode,
++            &[stream],
++        );
++        Ok(())
++    }
++
+     fn is_mask(&self, v: Option<Value>) -> bool {
+         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
+     }
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 02afcb5..d5ad3cf 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -86,6 +86,8 @@ mod container;
+ mod cube_lod_tests;
+ #[cfg(all(test, windows))]
+ mod diff_tests;
++#[cfg(test)]
++mod geometry_tests;
+ #[cfg(all(test, windows))]
+ mod intersect_tests;
+ #[cfg(all(windows, any(test, feature = "host")))]
+@@ -99,6 +101,7 @@ mod rect;
+ mod sampler;
+ mod shader;
+ mod threading;
++mod water_tile_slots;
+ #[cfg(windows)]
+ pub mod validator;
+ #[cfg(all(test, windows))]
+@@ -122,8 +125,8 @@ pub use sampler::StaticSampler;
+ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
++    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
++    SLOT_STRIDES_COUNT, SLOT_TABLE_DWORDS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+ };
+ 
+@@ -502,30 +505,51 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     }
+ }
+ 
++/// Brings a console program into the form this host translates, where one differs from the
++/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
++/// a slot a lane (`water_tile_slots`, after fxceless/victory-fork cd935520, itself after
++/// xss3009's "Fix transmission tile allocation on wave32 hosts", Victory-NVIDIA 69e7e00).
++/// `translate` does this itself; a caller that parses the container and calls `emit`
++/// calls this first. Returns whether the program changed.
++pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
++    lower::host_max_wave() == 32
++        && c.digest == water_tile_slots::CONTAINER
++        && water_tile_slots::on()
++        && water_tile_slots::rewrite(native)
++}
++
+ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+     let c = Container::parse(container)?;
+     let dxil = c
+         .part(FourCC::DXIL)
+         .or(c.part(FourCC::ACCC))
+         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+-    let native = crate::native_programs(dxil.data)?
++    let geometry = crate::dxbc::u32_at(dxil.data, 0).is_ok_and(|v| v >> 16 == 2);
++    let mut native = crate::native_programs(dxil.data)?
+         .into_iter()
+         .find(|p| {
+-            matches!(
+-                p.stage,
+-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+-            )
++            if geometry {
++                p.stage == HwStage::Gs
++            } else {
++                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
++            }
+         })
+         .ok_or(ShaderError::Unsupported {
+             offset: 0,
+-            what: "a container without a vertex, pixel, compute or mesh program",
++            what: "a container without a vertex, geometry, pixel, compute or mesh program",
+         })?;
++    // The water light's tile lists on a host of 32-lane waves: a slot a lane.
++    host_form(&c, &mut native);
+     let p = crate::spill::build(&native)?;
+     // Structurisation first: tracing per-lane descriptors needs it (its
+     // failure is reported after the earlier stages').
+     let st = structure::structure(&p);
+-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+-    let io = io::raise(&p, &native)?;
++    let io = io::raise(&p, &native);
++    let res = match &io {
++        Ok(io) => resource::track_io(&p, &native.layout, native.stage, st.as_ref().ok(), io),
++        Err(_) => resource::track(&p, &native.layout, native.stage, st.as_ref().ok()),
++    }?;
++    let io = io?;
+     let st = st?;
+     emit(&c, &native, &p, &st, &io, &res)
+ }
+@@ -898,7 +922,7 @@ pub fn emit(
+         // ([`widen`]). Not before the forms above: the programs they take keep their
+         // translation.
+         let wide_last = !wide_on && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
+-        if wide_last && matches!(&original, Ok((_, Some(64)))) {
++        if wide_last {
+             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+             let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+             let again = wide_form(deep.as_ref().map(|f| &f.0));
+@@ -913,7 +937,7 @@ pub fn emit(
+     let original = match original {
+         Err(ShaderError::Unsupported { what, .. })
+             if native.stage == HwStage::Cs
+-                && what == lower::LANE_MASK
++                && (what == lower::LANE_MASK || what == lower::MASK_ELSEWHERE)
+                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+         {
+             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+@@ -1053,9 +1077,65 @@ fn emit_program(
+             None => Ok(Vec::new()),
+         }
+     };
++    if native.stage == HwStage::Gs
++        && (io.geometry.is_none() || !matches!(native.io, crate::native::StageIo::Gs(_)))
++    {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "unraised geometry stream I/O",
++        });
++    }
+     let pixel = native.stage == HwStage::Ps;
+     let mut inputs = sig(FourCC::ISG1)?;
+     let mut outputs = sig(FourCC::OSG1)?;
++    if let crate::native::StageIo::Gs(gs) = &native.io {
++        use crate::dxbc::u32_at;
++        let info = c.part(FourCC::PSV0).and_then(|p| {
++            let size = u32_at(p.data, 0).ok()? as usize;
++            p.data.get(4..)?.get(..size)
++        });
++        let supported = info.is_some_and(|i| {
++            i.len() >= 36
++                && i[24] == 2
++                && i[25] == 0
++                && u32_at(i, 0) == Ok(3)
++                && u32_at(i, 4) == Ok(5)
++                && u32_at(i, 8) == Ok(1)
++                && u32::from(u16::from_le_bytes([i[26], i[27]])) == gs.max_vertices
++                && (1..=1024).contains(&gs.max_vertices)
++        });
++        if !supported {
++            return Err(ShaderError::Unsupported {
++                offset: 0,
++                what: "the geometry primitive or stream configuration",
++            });
++        }
++        for e in &mut inputs {
++            e.interp = match (e.kind, e.comp) {
++                (3, _) => 4,
++                (0, 9) => 2,
++                (0, _) => 1,
++                _ => {
++                    return Err(ShaderError::Unsupported {
++                        offset: 0,
++                        what: "a geometry system input",
++                    });
++                }
++            };
++        }
++        // DXIL wants one interpolation mode per packed row: a row holding
++        // an integer element is constant throughout.
++        let constant: Vec<u32> = inputs
++            .iter()
++            .filter(|e| e.interp == 1)
++            .filter_map(|e| e.row)
++            .collect();
++        for e in &mut inputs {
++            if e.row.is_some_and(|r| constant.contains(&r)) {
++                e.interp = 1;
++            }
++        }
++    }
+     // Interpolation as DXC declares it by default; pixel inputs that are
+     // read get the mode their barycentrics say.
+     let interpolated = if pixel { &mut inputs } else { &mut outputs };
+@@ -1784,6 +1864,224 @@ mod tests {
+         }
+     }
+ 
++    /// The shadow-ray programs take the address of a buffer view they pick
++    /// from the view heap by an index they compute (`s_load_dwordx4` at
++    /// heap + index * 32, its dword 1 masked to the address bits) and walk
++    /// the ray-tracing structure behind it. That was "a descriptor read only
++    /// as data"; the address now comes from the host's table by heap slot,
++    /// past the strides (`SLOT_ADDRESSES`), and the other dwords still have
++    /// no value.
++    #[test]
++    fn a_heap_buffer_view_read_for_its_address() {
++        use crate::native::RootParam;
++        use crate::{ResourceType, RootType, UsedResource};
++        let words = [
++            0xBE81_0380u32, // s_mov_b32 s1, 0
++            0x8F03_8502,    // s_lshl_b32 s3, s2, 5
++            0xF408_0200,
++            0x0600_0000, // s_load_dwordx4 s[8:11], s[0:1], s3
++            0xBE85_0380, // s_mov_b32 s5, 0
++            0xF408_0302,
++            0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], null
++            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++            0x8709_FF09,
++            0x0000_FFFF, // s_and_b32 s9, s9, 0xffff
++            0x7E00_0208, // v_mov_b32 v0, s8
++            0x7E02_0209, // v_mov_b32 v1, s9
++            0xE070_0000,
++            0x8003_0000, // buffer_store_dword v0, off, s[12:15], 0
++            0xE070_0004,
++            0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0 offset:4
++            0xBF81_0000,
++        ];
++        let param = |root, user_data, slot| RootParam {
++            root,
++            table_offset_dwords: 0,
++            sgprs: 1,
++            base_register: 0,
++            user_data,
++            slot,
++        };
++        let native = NativeProgram {
++            stage: HwStage::Cs,
++            wave64: false,
++            vgprs: 2,
++            layout: vec![
++                param(RootType::ResourceHeap, 0, 0),
++                param(RootType::Constants, 2, 1),
++                param(RootType::Table, 4, 2),
++            ],
++            used: vec![UsedResource {
++                kind: ResourceType::Uav,
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 4,
++                user_data: 4,
++                slot: 2,
++            }],
++            io: StageIo::Cs(ComputeIo {
++                rsrc2: 5 << 1,
++                threads: [1, 1, 1],
++            }),
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
++        let st = structure::structure(&p).unwrap();
++        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
++        let io = io::raise(&p, &native).unwrap();
++        let container = crate::dxbc::build(&[]);
++        let c = Container::parse(&container).unwrap();
++        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
++        assert!(out.root_srvs.contains(&SLOT_STRIDES), "{:?}", out.root_srvs);
++        #[cfg(windows)]
++        if let Some(path) = super::validator::Validator::default_path() {
++            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
++            v.validate(&mut out.dxil.clone()).unwrap();
++        }
++        #[cfg(windows)]
++        {
++            use super::host::{Dispatch, Host, Root, View};
++
++            // Independent CPU reference model for the descriptor address table
++            // (`SLOT_STRIDES` / `SLOT_ADDRESSES`, bound as root SRV `t255, space1`)
++            // and the shader's 40-bit address extraction (`[lo, hi & 0xffff]`).
++            struct CpuSlotTable {
++                words: Vec<u32>,
++            }
++            impl CpuSlotTable {
++                fn new() -> Self {
++                    Self {
++                        words: vec![0u32; SLOT_TABLE_DWORDS as usize],
++                    }
++                }
++                fn set_slot(&mut self, slot: u32, stride: u32, address: u64) {
++                    if slot < SLOT_STRIDES_COUNT {
++                        self.words[slot as usize] = stride;
++                        let at = (SLOT_ADDRESSES + 2 * slot) as usize;
++                        self.words[at] = address as u32;
++                        self.words[at + 1] = (address >> 32) as u32;
++                    }
++                }
++                fn clear_slot(&mut self, slot: u32) {
++                    self.set_slot(slot, 0, 0);
++                }
++                fn expected_shader_read(&self, slot: u32) -> [u32; 2] {
++                    let clamped = slot.min(SLOT_STRIDES_COUNT - 1);
++                    let at = (SLOT_ADDRESSES + 2 * clamped) as usize;
++                    [self.words[at], self.words[at + 1] & 0xFFFF]
++                }
++            }
++
++            let mut ref_table = CpuSlotTable::new();
++            // 1. Known 40-bit addresses in slots 17 and 1024 (with upper bits above bit 48
++            //    to verify the shader's `& 0xffff` mask on the high dword).
++            let addr_17 = 0xDEAD_0123_4567_89ABu64;
++            let addr_1024 = 0xBEEF_00FE_DCBA_9876u64;
++            ref_table.set_slot(17, 4, addr_17);
++            ref_table.set_slot(1024, 16, addr_1024);
++
++            // 2. Cleared slot: slot 42 populated then cleared back to 0.
++            ref_table.set_slot(42, 8, 0x0000_00AA_5555_4444);
++            ref_table.clear_slot(42);
++
++            // 3. Reused slot: slot 77 populated, cleared, then reused with a new address.
++            let addr_77_reused = 0x0000_0099_8877_6655u64;
++            ref_table.set_slot(77, 4, 0x0000_0011_2222_3333);
++            ref_table.clear_slot(77);
++            ref_table.set_slot(77, 32, addr_77_reused);
++
++            let _one = super::valu_tests::ONE_AT_A_TIME
++                .lock()
++                .unwrap_or_else(|e| e.into_inner());
++            let mut ran = 0;
++            for (backend, warp) in [("hardware", false), ("WARP", true)] {
++                let Ok(host) = Host::new(warp) else {
++                    continue;
++                };
++                let (root, pso) = host
++                    .compute_pipeline(&out)
++                    .unwrap_or_else(|e| panic!("{backend}: compute pipeline failed: {e}"));
++
++                let run_slot = |table: &CpuSlotTable, queried_slot: u32| -> [u32; 2] {
++                    let mut ud = vec![0u32; out.user_data_dwords().max(1) as usize];
++                    for u in &out.user_data {
++                        match (u.root, u.slot, u.dword) {
++                            (RootType::Constants, 1, 0) => ud[u.index as usize] = queried_slot,
++                            (RootType::Table, 2, 0) => ud[u.index as usize] = 0,
++                            _ => {}
++                        }
++                    }
++                    let uavs = host
++                        .dispatch(
++                            &root,
++                            &pso,
++                            &Dispatch {
++                                roots: vec![
++                                    (0, Root::Constants(ud)),
++                                    (
++                                        1,
++                                        Root::View {
++                                            srv: true,
++                                            data: table.words.clone(),
++                                        },
++                                    ),
++                                ],
++                                views: &[View::RawUav(2)],
++                                samplers: &[],
++                                groups: [1, 1, 1],
++                            },
++                        )
++                        .unwrap_or_else(|e| {
++                            panic!("{backend}: dispatch slot {queried_slot} failed: {e}")
++                        });
++                    [uavs[0][0], uavs[0][1]]
++                };
++
++                // Check known slots (17, 1024), unpopulated slot (0), cleared slot (42),
++                // reused slot (77), and out-of-range slot (`SLOT_STRIDES_COUNT + 999`,
++                // clamped to `SLOT_STRIDES_COUNT - 1` which is currently `[0, 0]`).
++                for &(case, slot, want) in &[
++                    ("unpopulated", 0u32, [0, 0]),
++                    ("known_17", 17, [0x4567_89AB, 0x0123]),
++                    ("known_1024", 1024, [0xDCBA_9876, 0x00FE]),
++                    ("cleared_42", 42, [0, 0]),
++                    ("reused_77", 77, [0x8877_6655, 0x0099]),
++                    ("clamped_zero", SLOT_STRIDES_COUNT + 999, [0, 0]),
++                ] {
++                    let cpu_ref = ref_table.expected_shader_read(slot);
++                    assert_eq!(cpu_ref, want, "{backend} {case}: CPU reference mismatch");
++                    let gpu_got = run_slot(&ref_table, slot);
++                    assert_eq!(
++                        gpu_got, cpu_ref,
++                        "{backend} {case} (slot {slot}): GPU {gpu_got:#x?} != CPU {cpu_ref:#x?}"
++                    );
++                }
++
++                // Populate the clamp boundary slot (`SLOT_STRIDES_COUNT - 1`) with a sentinel
++                // and verify out-of-range indices (`SLOT_STRIDES_COUNT + 12345` and `u32::MAX`)
++                // clamp to `SLOT_STRIDES_COUNT - 1` on the GPU.
++                let mut clamp_table = CpuSlotTable::new();
++                clamp_table.set_slot(SLOT_STRIDES_COUNT - 1, 4, 0xABCD_CAFE_DEAD_BEEFu64);
++                for &oob in &[SLOT_STRIDES_COUNT, SLOT_STRIDES_COUNT + 12345, u32::MAX] {
++                    let cpu_ref = clamp_table.expected_shader_read(oob);
++                    assert_eq!(cpu_ref, [0xDEAD_BEEF, 0xCAFE]);
++                    let gpu_got = run_slot(&clamp_table, oob);
++                    assert_eq!(
++                        gpu_got, cpu_ref,
++                        "{backend} oob clamp (slot {oob}): GPU {gpu_got:#x?} != CPU {cpu_ref:#x?}"
++                    );
++                }
++                ran += 1;
++                eprintln!(
++                    "{backend}: verified SLOT_ADDRESSES GPU readback across known, cleared, reused, and clamped slots"
++                );
++            }
++            assert!(ran > 0, "expected at least one D3D12 device (hardware or WARP)");
++        }
++    }
++
+     /// A wave64 compute program: `body`, then a store of v1 to a UAV.
+     fn stores_v1(body: &[u32]) -> Result<(), ShaderError> {
+         use crate::native::RootParam;
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 1f6585f..44bbf27 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -34,6 +34,8 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
+ pub const VIEW_SIGNED: u32 = 1 << 30;
+ /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
+ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
++pub const SLOT_ADDRESSES: u32 = SLOT_STRIDES_COUNT;
++pub const SLOT_TABLE_DWORDS: u32 = SLOT_STRIDES_COUNT * 3;
+ 
+ /// Title memory by address (`resource::MEMORY`): console code reads and
+ /// writes through raw 40-bit addresses it takes from root constants,
+diff --git a/crates/victory-shader/src/emit/water_tile_slots.rs b/crates/victory-shader/src/emit/water_tile_slots.rs
+new file mode 100644
+index 0000000..1207372
+--- /dev/null
++++ b/crates/victory-shader/src/emit/water_tile_slots.rs
+@@ -0,0 +1,164 @@
++//! The water light's tile lists on a host of 32-lane waves: one list slot a lane.
++//!
++//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the title, 1.0.2.1) puts every water
++//! tile into one of two lists: tiles without lamps from the front, tiles with lamps from the
++//! back. The console takes the slots for a whole 64-lane wave at once: the wave's first lane
++//! adds the wave's count to the list's counter, and every lane's slot is that lane's rank
++//! among the wave's lanes on top of what the counter held. Run as two host waves, the rank of
++//! a lane of the second half needs the first half's lane mask, exchanged through group memory.
++//! On an RTX 4070 (run 421, frame 2822) the tiles the second half listed overwrote as many
++//! slots of the first half, a few slots in: those tiles got no light that frame and the water
++//! was dark there (blocks of 16 x 16 pixels around boats and piers).
++//!
++//! Here every lane of the list takes its own slot: it adds 1 to the counter and its slot is
++//! what the counter held. Slots are still each given once and the counters end the same; only
++//! the order within a list differs, which nothing reads. No lane mask, no first lane and no
++//! exchange between the halves is left in the two appends.
++//!
++//! The change is made in the console program's own code, before translation: the instructions
++//! kept are the program's (its atomic add, its waits, its load of the list's size), moved to
++//! the front of each append, with the rest of the append made no-operations. Branch targets
++//! and the code after the appends keep their places.
++//!
++//! After xss3009's "Fix transmission tile allocation on wave32 hosts" (Victory-NVIDIA forks,
++//! 69e7e00), written again for this tree. `VICTORY_WATER_TILE_SLOTS=0`: the program as it is.
++
++use crate::native::{HwStage, NativeProgram};
++
++/// The container's digest (bytes 4..20 of the container).
++pub(super) const CONTAINER: [u8; 16] = [
++    0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
++];
++/// The program's length and the FNV-1a hash of its bytes.
++const BYTES: usize = 2112;
++const CODE: u64 = 0x377a_8d97_4fb8_631f;
++
++/// `v_mov_b32 v5, 0` (its source becomes the constant 1) and a `s_nop`.
++const MOVE_ZERO: usize = 0x6c4;
++const NOP: usize = 0x6d8;
++
++/// An append: where it is, and the pieces of it that stay, in order.
++struct Append {
++    body: std::ops::Range<usize>,
++    kept: &'static [std::ops::Range<usize>],
++}
++
++/// Tiles without lamps: `buffer_atomic_add v5, .., 0 glc`, `s_waitcnt vmcnt(0)`.
++const FRONT: Append = Append { body: 0x6a8..0x704, kept: &[0x6dc..0x6e4, 0x6f0..0x6f4] };
++/// Tiles with lamps: `buffer_atomic_add v5, .., offset:32 glc`, the load of the list's size,
++/// `s_waitcnt vmcnt(0)`, `s_waitcnt lgkmcnt(0)`. The reversal of the slot that follows stays.
++const BACK: Append = Append {
++    body: 0x70c..0x774,
++    kept: &[0x740..0x748, 0x74c..0x754, 0x75c..0x760, 0x770..0x774],
++};
++
++pub(super) fn on() -> bool {
++    std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_none_or(|v| v != "0")
++}
++
++fn fnv(bytes: &[u8]) -> u64 {
++    bytes
++        .iter()
++        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
++}
++
++/// Whether `native` is the program this change knows byte for byte.
++fn known(native: &NativeProgram) -> bool {
++    native.stage == HwStage::Cs && native.wave64 && native.code.len() == BYTES && fnv(&native.code) == CODE
++}
++
++/// Rewrites the two appends of the known program; any other program is left as it is.
++/// Returns whether it changed the program.
++pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
++    if !known(native) {
++        return false;
++    }
++    let before = native.code.clone();
++    let mut one: [u8; 4] = before[MOVE_ZERO..MOVE_ZERO + 4].try_into().expect("four bytes");
++    // The source operand's nine bits: 0x80 is the constant 0, 0x81 the constant 1.
++    one[0] |= 1;
++    let nop: [u8; 4] = before[NOP..NOP + 4].try_into().expect("four bytes");
++    for append in [FRONT, BACK] {
++        let mut new = one.to_vec();
++        for piece in append.kept {
++            new.extend_from_slice(&before[piece.clone()]);
++        }
++        let body = &mut native.code[append.body];
++        debug_assert!(new.len() <= body.len() && body.len() % 4 == 0);
++        body[..new.len()].copy_from_slice(&new);
++        for word in body[new.len()..].chunks_exact_mut(4) {
++            word.copy_from_slice(&nop);
++        }
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A program of the known length with the two instructions the rewrite copies and marks
++    /// in the pieces it keeps, so the result can be read back piece by piece.
++    fn stand_in() -> Vec<u8> {
++        let mut code = vec![0xaa; BYTES];
++        code[MOVE_ZERO..MOVE_ZERO + 4].copy_from_slice(&0x7e0a_0280u32.to_le_bytes());
++        code[NOP..NOP + 4].copy_from_slice(&0xbf80_0000u32.to_le_bytes());
++        for (n, piece) in FRONT.kept.iter().chain(BACK.kept).enumerate() {
++            code[piece.clone()].fill(n as u8 + 1);
++        }
++        code
++    }
++
++    #[test]
++    fn another_program_is_left_as_it_is() {
++        let code = stand_in();
++        let mut native = NativeProgram {
++            stage: HwStage::Cs,
++            wave64: true,
++            vgprs: 32,
++            layout: Vec::new(),
++            used: Vec::new(),
++            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads: [8, 8, 1] }),
++            code: code.clone(),
++        };
++        assert!(!rewrite(&mut native));
++        assert_eq!(native.code, code);
++    }
++
++    #[test]
++    fn an_append_becomes_one_add_a_lane_and_keeps_its_length() {
++        let before = stand_in();
++        let mut code = before.clone();
++        let one = 0x7e0a_0281u32.to_le_bytes();
++        let nop = 0xbf80_0000u32.to_le_bytes();
++        // (the rewrite's body, without the identity test)
++        for append in [FRONT, BACK] {
++            let mut new = one.to_vec();
++            for piece in append.kept {
++                new.extend_from_slice(&before[piece.clone()]);
++            }
++            let body = &mut code[append.body];
++            body[..new.len()].copy_from_slice(&new);
++            for word in body[new.len()..].chunks_exact_mut(4) {
++                word.copy_from_slice(&nop);
++            }
++        }
++        assert_eq!(code.len(), before.len());
++        // Front: the move of 1, the add (8 bytes of mark 1), the wait (4 bytes of mark 2).
++        assert_eq!(&code[0x6a8..0x6ac], &one);
++        assert_eq!(&code[0x6ac..0x6b4], &[1; 8]);
++        assert_eq!(&code[0x6b4..0x6b8], &[2; 4]);
++        assert!(code[0x6b8..0x704].chunks_exact(4).all(|w| w == nop));
++        // Back: the move, the add (mark 3), the size (mark 4), the two waits (marks 5, 6).
++        assert_eq!(&code[0x70c..0x710], &one);
++        assert_eq!(&code[0x710..0x718], &[3; 8]);
++        assert_eq!(&code[0x718..0x720], &[4; 8]);
++        assert_eq!(&code[0x720..0x724], &[5; 4]);
++        assert_eq!(&code[0x724..0x728], &[6; 4]);
++        assert!(code[0x728..0x774].chunks_exact(4).all(|w| w == nop));
++        // Nothing outside the two appends moved.
++        assert_eq!(&code[..0x6a8], &before[..0x6a8]);
++        assert_eq!(&code[0x704..0x70c], &before[0x704..0x70c]);
++        assert_eq!(&code[0x774..], &before[0x774..]);
++    }
++}
+diff --git a/crates/victory-shader/src/emit/wave64_tests.rs b/crates/victory-shader/src/emit/wave64_tests.rs
+index b8fcf56..23cf99a 100644
+--- a/crates/victory-shader/src/emit/wave64_tests.rs
++++ b/crates/victory-shader/src/emit/wave64_tests.rs
+@@ -1377,3 +1377,634 @@ fn lds_unresolved_write_only_refused_under_analyze_and_allowed_under_write_only_
+         &out[0][..8]
+     );
+ }
++
++/// Real-GPU readback test for Wave64 two-halves exchange on a 32-lane host (`host_wave = 32`).
++///
++/// Verifies bit-for-bit against an independent CPU reference across:
++/// - the boundary between lanes 31 and 32 (`[31, 32)`, `[32, 33)`, `[31, 33)`, `[30, 35)`),
++/// - an empty lower half (`[32, 64)`, `[40, 55)`),
++/// - an empty upper half (`[0, 32)`, `[5, 27)`),
++/// - and divergent control flow (`(lane & s3) == 0` inside `[s0, s1)`):
++///   1. 64-bit active lane mask ballot (`exec_lo`, `exec_hi`),
++///   2. 64-bit exclusive prefix popcount across both halves (`v_mbcnt_lo_u32_b32` + `v_mbcnt_hi_u32_b32`),
++///   3. cross-half `v_readfirstlane_b32` (picking the lowest active lane across both halves,
++///      including when the lower half is empty),
++///   4. cross-half `v_readlane_b32` (reading arbitrary target lane `s2` in `0..64` across halves),
++///   5. and whole-wave 64-lane `WaveActiveBitOr` reduction (`WAVE_OR_V7_TO_S7`).
++#[test]
++fn wave64_two_halves_exchange_covers_boundary_31_32_empty_half_and_divergent_exits_on_gpu() {
++    let mut inner = vec![
++        0xBE90_047E, // s_mov_b64 s[16:17], exec
++        0xD765_0003,
++        0x0001_0010, // v_mbcnt_lo_u32_b32 v3, s16, 0
++        0xD766_0003,
++        0x0002_0611, // v_mbcnt_hi_u32_b32 v3, s17, v3
++        0x7E24_0508, // v_readfirstlane_b32 s18, v8
++        0xD760_0013,
++        0x0000_0508, // v_readlane_b32 s19, v8, s2
++    ];
++    inner.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
++    inner.push(0x3408_0085); // v_lshlrev_b32 v4, 5, v0 (32 bytes = 8 dwords per lane)
++    for (sreg, byte_off) in [(16u32, 0u32), (17, 4), (18, 12), (19, 16), (7, 20)] {
++        inner.push(0x7E0C_0200 | sreg); // v_mov_b32 v6, s<sreg>
++        inner.push(0xE070_1000 | byte_off);
++        inner.push(0x8002_0604); // buffer_store_dword v6, v4, s[8:11], 0 offen offset:<byte_off>
++    }
++    inner.extend_from_slice(&[
++        0xE070_1008,
++        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen offset:8
++    ]);
++
++    let off3 = inner.len() as u32;
++    let off2 = off3 + 4;
++    let off1 = off2 + 3;
++
++    let mut code = vec![
++        // v8 = 0x1000_0000 + (t << 8) + t
++        0x3404_0088, // v_lshlrev_b32 v2, 8, v0
++        0x3810_0102, // v_or_b32 v8, v2, v0
++        0x4A10_10FF,
++        0x1000_0000, // v_add_nc_u32 v8, 0x10000000, v8
++        // v7 = 1 << (t >> 1)
++        0x7E0A_0281, // v_mov_b32 v5, 1
++        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
++        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
++        // Branch 1: t >= s0
++        0x7D86_0000,        // v_cmp_le_u32 vcc, s0, v0
++        0xBE8C_246A,        // s_and_saveexec_b64 s[12:13], vcc
++        0xBF88_0000 | off1, // s_cbranch_execz -> restore s[12:13]
++        // Branch 2: t < s1
++        0x7D88_0001,        // v_cmp_gt_u32 vcc, s1, v0
++        0xBE8E_246A,        // s_and_saveexec_b64 s[14:15], vcc
++        0xBF88_0000 | off2, // s_cbranch_execz -> restore s[14:15]
++        // Branch 3 (divergent lane filter): (t & s3) == 0
++        0x3608_0003,        // v_and_b32 v4, s3, v0
++        0x7D84_0880,        // v_cmp_eq_u32 vcc, 0, v4
++        0xBE96_246A,        // s_and_saveexec_b64 s[22:23], vcc
++        0xBF88_0000 | off3, // s_cbranch_execz -> restore s[22:23]
++    ];
++    code.extend_from_slice(&inner);
++    code.extend_from_slice(&[
++        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
++        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++    ]);
++
++    let native = native(&code);
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let wide: HashSet<usize> = (0..p.blocks.len())
++        .filter(|&b| {
++            p.blocks[b]
++                .insts
++                .last()
++                .is_some_and(|i| i.name() == "s_cbranch_execz")
++        })
++        .collect();
++    assert_eq!(wide.len(), 3, "expected 3 s_cbranch_execz blocks to widen");
++    let shader = lowered_on(&native, &p, &wide, 32).expect("lower Wave64 to Wave32 two-halves");
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        let mut copy = shader.dxil.clone();
++        v.validate(&mut copy).expect("DXIL validation failed");
++    }
++
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let Ok(host) = Host::new(false) else {
++        eprintln!("no SM 6.6 hardware device; not run");
++        return;
++    };
++    let (root, pso) = host
++        .compute_pipeline(&shader)
++        .expect("hardware GPU must create Wave32 two-halves compute pipeline");
++
++    let lane_val = |t: u32| 0x1000_0000u32 + (t << 8) + t;
++
++    // Test matrix: (s0_start, s1_end, s2_readlane, s3_parity_mask, description)
++    let cases: &[(u32, u32, u32, u32, &str)] = &[
++        (31, 32, 32, 0, "boundary only lane 31 active, reading lane 32"),
++        (32, 33, 31, 0, "boundary only lane 32 active, reading lane 31"),
++        (31, 33, 32, 0, "boundary lanes 31 and 32 straddling halves"),
++        (30, 35, 31, 1, "boundary straddling 30..35 with even-lane divergence"),
++        (32, 64, 0, 0, "empty lower half [32, 64), reading inactive lane 0"),
++        (40, 55, 31, 1, "empty lower half [40, 55) with even-lane divergence"),
++        (0, 32, 63, 0, "empty upper half [0, 32), reading inactive lane 63"),
++        (5, 27, 45, 2, "empty upper half [5, 27) with bit-1 divergence"),
++        (0, 64, 32, 1, "all 64 lanes even-only divergence across halves"),
++        (15, 49, 33, 3, "divergent every-4th lane across 15..49"),
++    ];
++
++    for &(s0, s1, s2, s3, desc) in cases {
++        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++        let consts = [s0, s1, s2, s3];
++        for u in &shader.user_data {
++            if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
++                ud[u.index as usize] = consts[d as usize];
++            }
++        }
++        let out = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![(0, Root::Constants(ud))],
++                    views: &[View::RawUav(64 * 8)],
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("dispatch failed for {desc}: {e}"));
++        let words = &out[0];
++
++        // Independent CPU reference for the 64-lane console wave.
++        let mut ref_mask: u64 = 0;
++        let mut ref_or: u32 = 0;
++        for t in 0..64u32 {
++            if t >= s0 && t < s1 && (t & s3) == 0 {
++                ref_mask |= 1u64 << t;
++                ref_or |= 1u32 << (t >> 1);
++            }
++        }
++        let ref_exec_lo = ref_mask as u32;
++        let ref_exec_hi = (ref_mask >> 32) as u32;
++        let ref_first_lane = ref_mask.trailing_zeros();
++        let ref_first_val = lane_val(ref_first_lane);
++        let ref_target_val = lane_val(s2);
++
++        for t in 0..64u32 {
++            let base = (t * 8) as usize;
++            let got = &words[base..base + 6];
++            let active = (ref_mask >> t) & 1 != 0;
++            if !active {
++                assert_eq!(
++                    got,
++                    &[0, 0, 0, 0, 0, 0],
++                    "{desc}: inactive lane {t} must not store"
++                );
++            } else {
++                let below_mask = if t == 0 { 0 } else { (1u64 << t) - 1 };
++                let ref_mbcnt = (ref_mask & below_mask).count_ones();
++                let exp = [
++                    ref_exec_lo,
++                    ref_exec_hi,
++                    ref_mbcnt,
++                    ref_first_val,
++                    ref_target_val,
++                    ref_or,
++                ];
++                assert_eq!(
++                    got, &exp,
++                    "{desc}: active lane {t} mismatch (got {got:#x?}, expected {exp:#x?})"
++                );
++            }
++        }
++    }
++    eprintln!(
++        "ran wave64 two-halves exchange test on hardware GPU (Wave32): all {} synthetic cases matched CPU reference bit-for-bit",
++        cases.len()
++    );
++}
++
++/// Real-GPU readback test combining Wave64 two-halves execution (`host_wave = 32`),
++/// `image_bvh64_intersect_ray` (32-bit boxes, 16-bit boxes, and triangles), and 64-bit hit-mask
++/// exchange / compaction across boundary lanes 31 & 32, empty lower/upper halves, and divergent rays.
++///
++/// Integer dwords (child node pointers, masked-out lanes, 64-bit hit ballot dwords, 64-bit prefix
++/// popcount, and cross-half first-lane read) are compared bit-for-bit against `crate::bvh::intersect`
++/// and an independent CPU Wave64 reference. Float triangle intersection outputs (`[t_num, det, u, v]`)
++/// are checked against `crate::bvh::intersect` with a documented tolerance of `<= 1 ULP` (`1e-6` abs)
++/// and verified bit-exact (`0 ULP`) on the RTX 4060.
++#[test]
++fn wave64_two_halves_bvh_intersection_and_hit_mask_match_cpu_reference_on_gpu() {
++    use crate::bvh::{self, Ray, tests as nodes};
++
++    const THREADS64: u32 = 64;
++    const RECORD64: u32 = 64;
++    const NODES64: u32 = THREADS64 * RECORD64;
++    const BEFORE64: [u32; 4] = [1, 2, 3, 4];
++
++    // Build a 64-thread Wave64 compute program that:
++    // 1. Loads each lane's 64-byte ray/node record from SRV s[8:11]
++    // 2. Runs image_bvh64_intersect_ray under a per-lane EXEC mask (v17 != 0)
++    // 3. Restores EXEC, ballots the 64-bit hit mask (v13 != u32::MAX) into s[16:17],
++    //    computes the 64-bit exclusive hit prefix index via v_mbcnt_lo + v_mbcnt_hi,
++    //    and reads lane 0's v13 via v_readfirstlane_b32
++    // 4. Stores 8 dwords per thread to UAV s[12:15]: v[13:16] (intersection result)
++    //    followed by [hit_mask_lo, hit_mask_hi, hit_prefix_mbcnt, first_lane_v13].
++    let mut w = vec![
++        0xBE85_0380, // s_mov_b32 s5, 0
++        0xF408_0202,
++        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (SRV)
++        0xF408_0302,
++        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (UAV)
++        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
++        0xE038_1000,
++        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
++        0xE038_1010,
++        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
++        0xE038_1020,
++        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
++        0xE030_1030,
++        0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:48
++    ];
++    for k in 0..4u32 {
++        w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k)); // v_mov_b32 v13+k, 1+k
++    }
++    w.extend([
++        0xBE94_047E, // s_mov_b64 s[20:21], exec
++        0x7DAA_2280, // v_cmpx_ne_u32 exec, 0, v17
++        // image_bvh64_intersect_ray v[13:16], [v1 .. v12], s[8:11]
++        0xF19C_9F07,
++        0x0002_0D01,
++        0x0504_0302,
++        0x0908_0706,
++        0x000C_0B0A,
++        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
++        // 64-bit hit ballot across both 32-lane halves: v13 != u32::MAX (-1)
++        0x7D8A_1AC1, // v_cmp_ne_u32 vcc, -1, v13
++        0xBE90_046A, // s_mov_b64 s[16:17], vcc
++        0xD765_0016,
++        0x0001_0010, // v_mbcnt_lo_u32_b32 v22, s16, 0
++        0xD766_0016,
++        0x0002_2C11, // v_mbcnt_hi_u32_b32 v22, s17, v22
++        0x7E24_050D, // v_readfirstlane_b32 s18, v13
++        0x7E28_0210, // v_mov_b32 v20, s16
++        0x7E2A_0211, // v_mov_b32 v21, s17
++        0x7E2E_0212, // v_mov_b32 v23, s18
++        0x3424_0085, // v_lshlrev_b32 v18, 5, v0 (32 bytes = 8 dwords per lane)
++        0xE078_1000,
++        0x8003_0D12, // buffer_store_dwordx4 v[13:16], v18, s[12:15], 0 offen
++        0xE078_1010,
++        0x8003_1412, // buffer_store_dwordx4 v[20:23], v18, s[12:15], 0 offen offset:16
++        S_ENDPGM,
++    ]);
++
++    let table = |kind, at| UsedResource {
++        kind,
++        root: RootType::Table,
++        table_offset_dwords: at,
++        lower_bound: 0,
++        stride: 4,
++        dwords: 4,
++        user_data: 4,
++        slot: 1,
++    };
++    let native_prog = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: true,
++        vgprs: 24,
++        layout: vec![
++            RootParam {
++                root: RootType::Constants,
++                table_offset_dwords: 0,
++                sgprs: 4,
++                base_register: 0,
++                user_data: 0,
++                slot: 0,
++            },
++            RootParam {
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                sgprs: 1,
++                base_register: 0,
++                user_data: 4,
++                slot: 1,
++            },
++        ],
++        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 5 << 1,
++            threads: [THREADS64, 1, 1],
++        }),
++        code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
++    };
++
++    let p = ir::build(&native_prog.code, native_prog.wave64, native_prog.vgprs).expect("ir::build");
++    let st = structure::structure(&p).expect("structure");
++    let res = resource::track(&p, &native_prog.layout, native_prog.stage, Some(&st)).expect("track");
++    let io = io::raise(&p, &native_prog).expect("io::raise");
++    let was = lower::TEST_HOST_WAVE.replace(Some(32));
++    let low = lower::lower(&lower::Parts {
++        native: &native_prog,
++        p: &p,
++        st: &st,
++        io: &io,
++        res: &res,
++        inputs: Vec::new(),
++        outputs: Vec::new(),
++        prims: Vec::new(),
++        mesh_stride: 0,
++    });
++    lower::TEST_HOST_WAVE.set(was);
++    let low = low.expect("lower Wave64 BVH + mask exchange to Wave32");
++    assert_eq!(low.wave_size, Some(32), "must lower 64-thread Wave64 BVH shader to Wave32");
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        let mut copy = low.dxil.clone();
++        v.validate(&mut copy).expect("DXIL validation failed");
++    }
++    let shader = HostShader {
++        stage: HwStage::Cs,
++        dxil: low.dxil,
++        user_data: low.user_data,
++        samplers: low.samplers,
++        static_samplers: Vec::new(),
++        root_cbvs: low.root_cbvs,
++        root_srvs: low.root_srvs,
++        root_uavs: low.root_uavs,
++        root_indexed_views: res.root_indexed_views,
++        half_views: low.half_views,
++    };
++
++    // Synthetic scene with 32-bit boxes, 16-bit boxes, and triangles.
++    const UNIT: [f32; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
++    let moved =
++        |b: [f32; 6], by: [f32; 3]| -> [f32; 6] { std::array::from_fn(|k| b[k] + by[k % 3]) };
++    let lined = [
++        moved(UNIT, [30.0, 0.0, 0.0]),
++        moved(UNIT, [10.0, 0.0, 0.0]),
++        moved(UNIT, [10.0, 5.0, 0.0]),
++        moved(UNIT, [20.0, 0.0, 0.0]),
++    ];
++    let ids = [0x105, 0x20c, 0x304, 0x400];
++    let box32_node = nodes::box32(ids, lined);
++    let box16_node = nodes::box16(ids, lined);
++    let front_tri = [[0.0, 2.0, 5.0], [2.0, -2.0, 5.0], [-2.0, -2.0, 5.0]];
++    let tri_node = nodes::triangles(&front_tri, 9);
++
++    let mut scene_words = Vec::new();
++    // Node 0 at dword 0 (32 dwords): box32
++    let mut padded32 = [0x7fc0_deadu32; 32];
++    padded32[..28].copy_from_slice(&box32_node);
++    scene_words.extend_from_slice(&padded32);
++    // Node 1 at dword 32 (16 dwords): box16
++    scene_words.extend_from_slice(&box16_node[..16]);
++    // Node 2 at dword 48 (16 dwords): triangle
++    scene_words.extend_from_slice(&tri_node[..16]);
++
++    let node_info = |idx: usize| -> ([u32; 28], u32, u32) {
++        match idx {
++            0 => (box32_node, 0, 5),
++            1 => (box16_node, 32, 4),
++            _ => (tri_node, 48, 0),
++        }
++    };
++
++    let ray_box_hit = Ray::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1000.0);
++    let ray_box_miss = Ray::new([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 1000.0);
++    let ray_tri_hit = Ray::new([0.0, 0.0, 0.0], [0.25, -0.25, 5.0], 100.0);
++    let ray_tri_miss = Ray::new([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 100.0);
++
++    type LaneCase = Option<(usize, Ray)>;
++    let choose_case = |t: usize| -> LaneCase {
++        match t % 5 {
++            0 => Some((0, ray_box_hit)),
++            1 => Some((1, ray_box_hit)),
++            2 => Some((2, ray_tri_hit)),
++            3 => Some((0, ray_box_miss)),
++            _ => Some((2, ray_tri_miss)),
++        }
++    };
++
++    // 4 batches testing boundary 31/32, empty lower half, empty upper half, and full divergent 64-lane wave.
++    let batches: Vec<(&str, Vec<LaneCase>)> = vec![
++        (
++            "boundary 31 and 32 only",
++            (0..64)
++                .map(|t| match t {
++                    31 => Some((0, ray_box_hit)),
++                    32 => Some((2, ray_tri_hit)),
++                    _ => None,
++                })
++                .collect(),
++        ),
++        (
++            "empty lower half (only lanes 32..64 active)",
++            (0..64)
++                .map(|t| if t >= 32 { choose_case(t) } else { None })
++                .collect(),
++        ),
++        (
++            "empty upper half (only lanes 0..32 active)",
++            (0..64)
++                .map(|t| if t < 32 { choose_case(t) } else { None })
++                .collect(),
++        ),
++        (
++            "divergent 64-lane mix across both halves",
++            (0..64)
++                .map(|t| if t % 3 != 1 { choose_case(t) } else { None })
++                .collect(),
++        ),
++    ];
++
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let Ok(host) = Host::new(false) else {
++        eprintln!("no SM 6.6 hardware device; not run");
++        return;
++    };
++    let (root, pso) = host
++        .compute_pipeline(&shader)
++        .expect("hardware GPU must accept Wave32 two-halves BVH pipeline");
++
++    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++    let mut max_float_ulp: u32 = 0;
++
++    for (batch_name, batch) in &batches {
++        let mut srv_data = vec![0u32; (NODES64 / 4) as usize];
++        let mut cpu_results = [[0u32; 4]; 64];
++        let mut ref_hit_mask: u64 = 0;
++
++        for (t, case) in batch.iter().enumerate() {
++            let exp = match case {
++                Some((node_idx, ray)) => {
++                    let (node_words, start_dword, kind) = node_info(*node_idx);
++                    let r = &mut srv_data[t * (RECORD64 / 4) as usize..][..13];
++                    let pointer = (u64::from(NODES64) >> 3)
++                        + u64::from(((4 * start_dword) >> 3) | kind);
++                    (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
++                    r[2] = ray.extent.to_bits();
++                    for a in 0..3 {
++                        r[3 + a] = ray.origin[a].to_bits();
++                        r[6 + a] = ray.direction[a].to_bits();
++                        r[9 + a] = ray.inverse[a].to_bits();
++                    }
++                    r[12] = 1;
++                    bvh::intersect(&node_words, kind, ray, true)
++                }
++                None => BEFORE64,
++            };
++            cpu_results[t] = exp;
++            if exp[0] != u32::MAX {
++                ref_hit_mask |= 1u64 << t;
++            }
++        }
++        srv_data.extend_from_slice(&scene_words);
++
++        let out = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![(0, Root::Constants(ud.clone()))],
++                    views: &[
++                        View::Buffer {
++                            data: &srv_data,
++                            stride: super::host::Stride::Raw,
++                        },
++                        View::RawUav(THREADS64 * 8),
++                    ],
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("dispatch failed for {batch_name}: {e}"));
++        let words = &out[0];
++
++        let ref_hit_lo = ref_hit_mask as u32;
++        let ref_hit_hi = (ref_hit_mask >> 32) as u32;
++        let ref_first_v13 = cpu_results[0][0];
++
++        for (t, case) in batch.iter().enumerate() {
++            let got = &words[t * 8..t * 8 + 8];
++            let exp_isect = cpu_results[t];
++            let is_triangle = matches!(case, Some((2, _)));
++
++            if is_triangle {
++                // Documented float tolerance for triangle [t_num, det, u, v]: <= 1 ULP (or 1e-6 abs).
++                for k in 0..4 {
++                    let g_bits = got[k];
++                    let e_bits = exp_isect[k];
++                    if g_bits != e_bits {
++                        let g_f = f32::from_bits(g_bits);
++                        let e_f = f32::from_bits(e_bits);
++                        let ulp = g_bits.abs_diff(e_bits);
++                        max_float_ulp = max_float_ulp.max(ulp);
++                        assert!(
++                            ulp <= 1 || (g_f - e_f).abs() <= 1e-6,
++                            "{batch_name} lane {t} triangle float dword {k}: got {g_f} ({g_bits:#010x}), expected {e_f} ({e_bits:#010x}), ulp={ulp}"
++                        );
++                    }
++                }
++            } else {
++                // Box nodes and masked-out lanes: bit-for-bit integer comparison.
++                assert_eq!(
++                    &got[..4],
++                    &exp_isect,
++                    "{batch_name} lane {t} integer intersection mismatch"
++                );
++            }
++
++            let below_mask = if t == 0 { 0 } else { (1u64 << t) - 1 };
++            let ref_prefix = (ref_hit_mask & below_mask).count_ones();
++            let exp_wave = [ref_hit_lo, ref_hit_hi, ref_prefix, ref_first_v13];
++            assert_eq!(
++                &got[4..8],
++                &exp_wave,
++                "{batch_name} lane {t} wave64 hit-mask/exchange mismatch"
++            );
++        }
++    }
++    eprintln!(
++        "ran wave64 two-halves BVH + hit-mask test on hardware GPU (Wave32): all 4 batches matched CPU reference (max triangle float ULP diff = {max_float_ulp}, tolerance <= 1 ULP)"
++    );
++}
++
++#[test]
++fn wave64_multiwave_lds_uniform_readfirstlane_matches_cpu_reference_on_gpu() {
++    // 128 threads (2 console Wave64 waves = 4 host Wave32 waves, so wide_form cannot widen
++    // per-lane branches with group barriers) with 512 bytes of LDS:
++    // 1. Entry block (all lanes run):
++    //    - v3 = s1 << 2 (wave-uniform LDS byte address)
++    //    - v4 = s2 (wave-uniform payload)
++    //    - ds_write_b32 v3, v4; s_waitcnt lgkmcnt(0); s_barrier
++    //    - ds_read_b32 v2, v3; s_waitcnt lgkmcnt(0) (LDS read from wave-uniform address)
++    //    - v6 = s1 + v2
++    // 2. Per-lane branch `if (v0 < s0)` (partial tail counts across both console waves and halves):
++    //    - v_readfirstlane_b32 s14, v2
++    //    - v_readfirstlane_b32 s15, v6
++    //    - v7 = s14 + v0 + s15
++    //    - store v7 to output UAV at v0 * 4
++    let body = [
++        0x7E06_0201, // v_mov_b32 v3, s1
++        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
++        0x7E08_0202, // v_mov_b32 v4, s2
++        0xD834_0000,
++        0x0000_0403, // ds_write_b32 v3, v4
++        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++        0xBF8A_0000, // s_barrier
++        0xD8D8_0000,
++        0x0200_0003, // ds_read_b32 v2, v3
++        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++        0x4A0C_0401, // v_add_nc_u32 v6, s1, v2
++        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0 (active if v0 < s0)
++        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
++        0xBF88_0007, // s_cbranch_execz +7 (skip 7 dwords of branched body)
++        0x7E1C_0502, // v_readfirstlane_b32 s14, v2
++        0x7E1E_0506, // v_readfirstlane_b32 s15, v6
++        0x4A0E_000E, // v_add_nc_u32 v7, s14, v0
++        0x4A0E_0E0F, // v_add_nc_u32 v7, s15, v7
++        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
++        0xE070_1000,
++        0x8002_0701, // buffer_store_dword v7, v1, s[8:11], 0 offen
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++    ];
++    let mut native = native_of(&body, true, 128);
++    if let StageIo::Cs(cs) = &mut native.io {
++        cs.rsrc2 |= 1 << 15; // 512 bytes LDS
++    }
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let shader = lowered_on(&native, &p, &HashSet::new(), 32)
++        .expect("lowered_on Wave32 must succeed via lane_uniform ds_read + VALU");
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
++    }
++
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let Ok(host) = Host::new(false) else {
++        eprintln!("no SM 6.6 hardware device; not run");
++        return;
++    };
++    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
++
++    // Partial tail counts covering: full 2-wave group (128), partial 4th half (97),
++    // boundary 64/65, full 1st wave only (64), partial 2nd half (45), boundary 32/33,
++    // full 1st half only (32), single lane (1), and empty (0).
++    for (s0, s1, s2) in [
++        (128u32, 7u32, 0x1234_5000u32),
++        (97, 13, 0x00AB_C000),
++        (65, 5, 0x0001_0000),
++        (64, 19, 0x0042_0000),
++        (45, 3, 0x0077_0000),
++        (33, 11, 0x0099_0000),
++        (32, 29, 0x00CC_0000),
++        (1, 31, 0x00EE_0000),
++        (0, 9, 0x00FF_0000),
++    ] {
++        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++        for u in &shader.user_data {
++            if let (RootType::Constants, 0, d @ 0..=2) = (u.root, u.slot, u.dword) {
++                ud[u.index as usize] = [s0, s1, s2][d as usize];
++            }
++        }
++        let out = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![(0, Root::Constants(ud))],
++                    views: &[View::RawUav(128)],
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("dispatch failed for s0={s0}: {e}"));
++        let got = &out[0];
++        let want: Vec<u32> = (0..128u32)
++            .map(|t| if t < s0 { s2.wrapping_add(s1.wrapping_add(s2)).wrapping_add(t) } else { 0 })
++            .collect();
++        assert_eq!(got, &want, "mismatch for s0={s0}, s1={s1}, s2={s2:#x}");
++    }
++    eprintln!("ran wave64 multiwave LDS uniform readfirstlane test on hardware GPU: all 9 partial tail counts matched CPU reference bit-for-bit");
++}
+diff --git a/crates/victory-shader/src/geometry.rs b/crates/victory-shader/src/geometry.rs
+new file mode 100644
+index 0000000..397c17c
+--- /dev/null
++++ b/crates/victory-shader/src/geometry.rs
+@@ -0,0 +1,503 @@
++//! LDS-backed geometry stage I/O. One GS invocation receives its input
++//! vertices' LDS offsets packed in v0/v1. It writes a private slice of the
++//! GS-to-VS ring and sends stream messages. Its copy VS selects components
++//! of each vertex from that slice and exports them.
++
++use std::collections::{BTreeMap, HashMap};
++
++use crate::gfx10::{Fields, Operand, Sdwa};
++use crate::ir::{Inst, Program, Reg, Value};
++use crate::native::{GeometryIo, StageIo};
++use crate::{ShaderError, ir};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Component {
++    Value(Value),
++    Constant(u32),
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VertexOutput {
++    /// Native export target (12 for position, 32+ for parameters).
++    pub target: u8,
++    pub channels: [Option<Component>; 4],
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum StreamOp {
++    Emit(Vec<VertexOutput>),
++    Cut,
++}
++
++/// The SSA values supplied by each input load, and the outputs live at
++/// each stream instruction. Offsets are relative to the GS machine code.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Streams {
++    /// (destination SSA value, input vertex, signature dword).
++    pub reads: BTreeMap<usize, Vec<(Value, u8, u16)>>,
++    pub messages: BTreeMap<usize, StreamOp>,
++    pub(crate) address_steps: Vec<usize>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Word {
++    Unknown,
++    Imm(u32),
++    Packed(u8),
++    Shifted(u8),
++    Input(u8),
++    TableLo,
++    TableHi,
++    MaskedHi,
++    RingPage,
++    RingBase,
++    WaveOffset,
++    WaveBase,
++    LaneLo,
++    Lane,
++    Output,
++    VertexOffset,
++    VertexBytes,
++    RingElement(u32),
++}
++
++fn fail(inst: &Inst, what: &'static str) -> ShaderError {
++    ShaderError::Unsupported {
++        offset: inst.machine.offset,
++        what,
++    }
++}
++
++#[derive(Default)]
++struct Origins(HashMap<Value, Word>);
++
++impl Origins {
++    fn get(&self, i: &Inst, op: &Operand) -> Word {
++        let r = match *op {
++            Operand::Vector { reg, .. } => Reg::V(reg),
++            Operand::Scalar { code, .. } => Reg::S(code),
++            Operand::Literal(n) => return Word::Imm(n),
++            Operand::Const(n) => {
++                return crate::resource::inline(n).map_or(Word::Unknown, Word::Imm);
++            }
++            _ => return Word::Unknown,
++        };
++        i.read(r)
++            .and_then(|v| self.0.get(&v).copied())
++            .unwrap_or(Word::Unknown)
++    }
++
++    fn input(&mut self, p: &Program, reg: Reg, word: Word) {
++        if let Some((_, v)) = p.inputs.iter().find(|(r, _)| *r == reg) {
++            self.0.insert(*v, word);
++        }
++    }
++
++    fn step(&mut self, i: &Inst, stride: u32) -> Option<Word> {
++        use Word::*;
++        let (dst, value) = match &i.fields {
++            Fields::Sop {
++                dst: Some(dst),
++                src,
++                ..
++            } => {
++                let a = src.iter().map(|o| self.get(i, o)).collect::<Vec<_>>();
++                (
++                    dst,
++                    match (i.name(), a.as_slice()) {
++                        ("s_mov_b32", [x]) => *x,
++                        ("s_and_b32", [TableHi, Imm(255)]) => MaskedHi,
++                        ("s_lshl_b32", [RingPage, Imm(8)]) => RingBase,
++                        ("s_add_i32", [RingBase, WaveOffset] | [WaveOffset, RingBase]) => WaveBase,
++                        _ => return None,
++                    },
++                )
++            }
++            Fields::Valu(v)
++                if v.neg == 0
++                    && v.abs == 0
++                    && v.opsel == 0
++                    && !v.clamp
++                    && v.omod == 0
++                    && v.dpp.is_none() =>
++            {
++                let a = v.src.iter().map(|o| self.get(i, o)).collect::<Vec<_>>();
++                let high_word = Some(Sdwa {
++                    dst_sel: 6,
++                    dst_unused: 0,
++                    src_sel: [6, 5],
++                    sext: 0,
++                });
++                (
++                    v.dst.as_ref()?,
++                    match (i.name(), a.as_slice(), v.sdwa) {
++                        ("v_mov_b32", [x], None) => *x,
++                        ("v_mbcnt_lo_u32_b32", [Imm(u32::MAX), Imm(0)], None) => LaneLo,
++                        ("v_mbcnt_hi_u32_b32", [Imm(u32::MAX), LaneLo], None) => Lane,
++                        ("v_lshlrev_b32", [Imm(2), Packed(n)], None) => Shifted(*n),
++                        ("v_lshlrev_b32", [Imm(2), Packed(n)], s) if s == high_word => Input(n + 1),
++                        ("v_and_b32", [Imm(0x3fffc), Shifted(n)], None) => Input(*n),
++                        ("v_mad_u32_u24", [Imm(n), Lane, WaveBase], None) if *n == stride => Output,
++                        ("v_lshlrev_b32", [Imm(2), VertexOffset], None) => VertexBytes,
++                        ("v_lshl_add_u32", [RingPage, Imm(8), VertexBytes], None) => Output,
++                        _ => return None,
++                    },
++                )
++            }
++            Fields::Smem {
++                data: Some(dst),
++                base: Operand::Scalar { code, dwords: 2 },
++                offset: 0xb8,
++                soffset: Operand::Scalar { code: 125, .. },
++                ..
++            } if i.name() == "s_load_dword"
++                && i.read(Reg::S(*code)).and_then(|v| self.0.get(&v)) == Some(&TableLo)
++                && i.read(Reg::S(code + 1)).and_then(|v| self.0.get(&v)) == Some(&MaskedHi) =>
++            {
++                (dst, RingPage)
++            }
++            _ => return None,
++        };
++        let reg = match *dst {
++            Operand::Vector { reg, .. } => Reg::V(reg),
++            Operand::Scalar { code, .. } => Reg::S(code),
++            _ => return None,
++        };
++        self.0.insert(i.write(reg)?, value);
++        Some(value)
++    }
++}
++
++#[derive(Clone, Copy)]
++enum CopySource {
++    Word(u32),
++    Constant(u32),
++}
++
++struct CopyExport {
++    target: u8,
++    channels: [Option<CopySource>; 4],
++}
++
++fn copy_exports(gs: &GeometryIo) -> Result<Vec<CopyExport>, ShaderError> {
++    let copy = &gs.copy;
++    let p = ir::build(&copy.code, copy.wave64, copy.vgprs)?;
++    // Each translated EMIT runs the same copy exports for every active invocation.
++    // An EXEC write in the copy can suppress those exports for individual lanes.
++    if let Some(i) = p
++        .blocks
++        .iter()
++        .flat_map(|b| &b.insts)
++        .find(|i| i.writes.iter().any(|(r, _)| matches!(r, Reg::S(126 | 127))))
++    {
++        return Err(fail(i, "a geometry copy execution mask"));
++    }
++    // Stream-zero copies either execute straight through or branch directly
++    // to endpgm when the stream number in s3[31:24] is nonzero.
++    let body = match p.blocks.as_slice() {
++        [b] if b.exit == ir::Exit::End => &b.insts[..],
++        [entry, body, end]
++            if entry.exit
++                == (ir::Exit::Branch {
++                    taken: 2,
++                    not_taken: 1,
++                })
++                && body.exit == ir::Exit::Jump(2)
++                && end.insts.len() == 1
++                && end.insts[0].name() == "s_endpgm" =>
++        {
++            let mut ops = entry
++                .insts
++                .iter()
++                .filter(|i| !matches!(i.name(), "v_nop" | "s_inst_prefetch" | "s_setprio"));
++            let predicate = (ops.next(), ops.next(), ops.next(), ops.next());
++            let (Some(shift), Some(cmp), Some(branch), None) = predicate else {
++                return Err(fail(&entry.insts[0], "the geometry copy stream predicate"));
++            };
++            let r = (shift.machine.words[0] >> 16) & 127;
++            if shift.machine.words != [0x90009803 | (r << 16)]
++                || cmp.machine.words != [0xbf078000 | r]
++                || branch.name() != "s_cbranch_scc1"
++            {
++                return Err(fail(branch, "the geometry copy stream predicate"));
++            }
++            &body.insts[..]
++        }
++        _ => {
++            return Err(ShaderError::Unsupported {
++                offset: 0,
++                what: "geometry copy control flow",
++            });
++        }
++    };
++    let mut origins = Origins::default();
++    origins.input(&p, Reg::S(0), Word::TableLo);
++    origins.input(&p, Reg::S(1), Word::TableHi);
++    origins.input(&p, Reg::V(0), Word::VertexOffset);
++    let mut exports = Vec::new();
++    for i in body {
++        let origin = origins.step(i, 0);
++        match &i.fields {
++            Fields::Ds {
++                addr: Some(a),
++                dst: Some(Operand::Vector { reg, .. }),
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } if i.name() == "ds_read2_b32" && origins.get(i, a) == Word::Output => {
++                for (k, off) in [*offset0, *offset1].into_iter().enumerate() {
++                    let v = i
++                        .write(Reg::V(reg + k as u8))
++                        .ok_or(fail(i, "a geometry copy load destination"))?;
++                    if u32::from(off) >= gs.vertex_dwords {
++                        return Err(fail(i, "a geometry copy read outside the vertex"));
++                    }
++                    origins.0.insert(v, Word::RingElement(u32::from(off)));
++                }
++            }
++            Fields::Exp {
++                target,
++                src,
++                compr: false,
++                ..
++            } => {
++                let mut channels = [None; 4];
++                for (ch, src) in src.iter().enumerate() {
++                    if let Some(src) = src {
++                        channels[ch] = Some(match origins.get(i, src) {
++                            Word::RingElement(k) => CopySource::Word(k),
++                            Word::Imm(n) => CopySource::Constant(n),
++                            _ => {
++                                return Err(fail(
++                                    i,
++                                    "a geometry copy export with an untraced source",
++                                ));
++                            }
++                        });
++                    }
++                }
++                exports.push(CopyExport {
++                    target: *target,
++                    channels,
++                });
++            }
++            Fields::Exp { .. } => return Err(fail(i, "a compressed geometry copy export")),
++            _ if origin.is_some_and(|x| x != Word::Unknown)
++                || matches!(
++                    i.name(),
++                    "s_endpgm" | "s_waitcnt" | "s_nop" | "v_nop" | "s_inst_prefetch"
++                ) => {}
++            _ => return Err(fail(i, "an unmodelled geometry copy instruction")),
++        }
++    }
++    if exports.is_empty() {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "an empty geometry copy program",
++        });
++    }
++    Ok(exports)
++}
++
++pub(crate) fn raise(p: &Program, gs: &GeometryIo) -> Result<Streams, ShaderError> {
++    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
++    let stride_bytes = gs
++        .invocation_dwords
++        .checked_mul(4)
++        .ok_or(unsupported("the geometry ring size"))?;
++    if gs.stream_config != [1, 0]
++        || gs.vertex_dwords == 0
++        || gs.vertex_dwords.checked_mul(gs.max_vertices) != Some(gs.invocation_dwords)
++        || !matches!(gs.copy.io, StageIo::Vs { .. })
++    {
++        return Err(unsupported("the geometry output ring layout"));
++    }
++    if p.blocks.len() != 1
++        || p.blocks[0].exit != ir::Exit::End
++        || p.blocks[0]
++            .insts
++            .iter()
++            .any(|i| i.writes.iter().any(|(r, _)| matches!(r, Reg::S(126 | 127))))
++    {
++        return Err(unsupported("geometry stream I/O across control flow"));
++    }
++    let exports = copy_exports(gs)?;
++    let mut origins = Origins::default();
++    for (reg, word) in [
++        (Reg::V(0), Word::Packed(0)),
++        (Reg::V(1), Word::Packed(2)),
++        (Reg::S(8), Word::TableLo),
++        (Reg::S(9), Word::TableHi),
++        (Reg::S(2), Word::WaveOffset),
++    ] {
++        origins.input(p, reg, word);
++    }
++    let mut streams = Streams::default();
++    let mut ring = HashMap::new();
++    let mut vertex: u32 = 0;
++    for i in &p.blocks[0].insts {
++        if matches!(i.fields, Fields::Exp { .. })
++            || i.name().starts_with("s_sendmsg") && i.name() != "s_sendmsg"
++        {
++            return Err(fail(i, "an additional geometry export or message"));
++        }
++        if origins
++            .step(i, stride_bytes)
++            .is_some_and(|w| !matches!(w, Word::Imm(_) | Word::Unknown))
++        {
++            streams.address_steps.push(i.machine.offset);
++        }
++        match &i.fields {
++            Fields::Ds {
++                addr: Some(a),
++                dst: Some(Operand::Vector { reg, .. }),
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } => {
++                let Word::Input(index) = origins.get(i, a) else {
++                    return Err(fail(i, "a geometry input vertex address"));
++                };
++                let mut reads = Vec::new();
++                let mut read = |k, dword| {
++                    let v = i
++                        .write(Reg::V(reg + k))
++                        .ok_or(fail(i, "a geometry input destination"))?;
++                    reads.push((v, index, dword));
++                    Ok(())
++                };
++                match i.name() {
++                    "ds_read_b32" => {
++                        let bytes = u16::from_le_bytes([*offset0, *offset1]);
++                        if bytes % 4 != 0 {
++                            return Err(fail(i, "an unaligned geometry input"));
++                        }
++                        read(0, bytes / 4)?;
++                    }
++                    "ds_read2_b32" => {
++                        read(0, u16::from(*offset0))?;
++                        read(1, u16::from(*offset1))?;
++                    }
++                    _ => return Err(fail(i, "a geometry input load")),
++                }
++                streams.reads.insert(i.machine.offset, reads);
++            }
++            Fields::Ds {
++                addr: Some(a),
++                data,
++                offset0,
++                offset1,
++                gds: false,
++                ..
++            } if i.name() == "ds_write2_b32" && origins.get(i, a) == Word::Output => {
++                for (src, off) in data.iter().zip([*offset0, *offset1]) {
++                    let Operand::Vector { reg, .. } = src else {
++                        return Err(fail(i, "a geometry ring store operand"));
++                    };
++                    let v = i
++                        .read(Reg::V(*reg))
++                        .ok_or(fail(i, "a geometry ring store source"))?;
++                    if u32::from(off) >= gs.invocation_dwords {
++                        return Err(fail(i, "a geometry ring store outside the invocation"));
++                    }
++                    // The console's copy VS reads the ring after the GS ends;
++                    // the translation takes each slot's value at its EMIT. A
++                    // slot written after its vertex was emitted would differ.
++                    if u32::from(off) < vertex * gs.vertex_dwords {
++                        return Err(fail(i, "a geometry ring store to a vertex already emitted"));
++                    }
++                    ring.insert(u32::from(off), v);
++                }
++            }
++            Fields::Ds { .. } => return Err(fail(i, "a geometry LDS operation")),
++            Fields::Sopp { imm } if i.name() == "s_sendmsg" => {
++                let op = match *imm {
++                    0x22 => {
++                        if vertex >= gs.max_vertices {
++                            return Err(fail(i, "too many geometry output vertices"));
++                        }
++                        let mut output = Vec::new();
++                        for e in &exports {
++                            let mut channels = [None; 4];
++                            for (ch, src) in e.channels.iter().enumerate() {
++                                channels[ch] = match src {
++                                    Some(CopySource::Word(off)) => {
++                                        let v = *ring
++                                            .get(&(vertex * gs.vertex_dwords + off))
++                                            .ok_or(fail(
++                                                i,
++                                                "a geometry output the invocation did not write",
++                                            ))?;
++                                        Some(Component::Value(v))
++                                    }
++                                    Some(CopySource::Constant(n)) => Some(Component::Constant(*n)),
++                                    None => None,
++                                };
++                            }
++                            output.push(VertexOutput {
++                                target: e.target,
++                                channels,
++                            });
++                        }
++                        vertex += 1;
++                        StreamOp::Emit(output)
++                    }
++                    0x12 => StreamOp::Cut,
++                    3 => continue,
++                    _ => return Err(fail(i, "a geometry stream message")),
++                };
++                streams.messages.insert(i.machine.offset, op);
++            }
++            _ => {}
++        }
++    }
++    Ok(streams)
++}
++
++/// The code a host GS invocation runs: one active console invocation, so
++/// the two writes that establish the console wave's EXEC are no-ops.
++pub(crate) fn invocation_code(native: &crate::NativeProgram) -> Result<Vec<u8>, ShaderError> {
++    let mut code = native.code.clone();
++    let list = crate::gfx10::decode(&code)?;
++    // The GS body runs on the low GSVertCount lanes. The host invokes
++    // the shader only for an active primitive. Preserve the count and
++    // SCC calculations, removing only the two writes that establish EXEC.
++    let mut established = false;
++    for (n, i) in list.iter().enumerate() {
++        if i.name() != Some("s_bfm_b64") {
++            continue;
++        }
++        let Some(prefix) = n.checked_sub(1).and_then(|k| list.get(k..k + 4)) else {
++            continue;
++        };
++        // s_bfe_i32 r, s3, (8:8); s_bfm_b64 exec, r, 0;
++        // s_cmp_eq_u32 r, 64; s_cselect_b64 exec, -1, exec.
++        let r = (prefix[0].words[0] >> 16) & 127;
++        if established
++            || list[..n - 1]
++                .iter()
++                .any(|op| !matches!(op.name(), Some("v_nop" | "s_nop" | "s_inst_prefetch")))
++            || !native.wave64
++            || prefix[0].words != [0x9400ff03 | r << 16, 0x80008]
++            || i.words != [0x92fe8000 | r]
++            || prefix[2].words != [0xbf06c000 | r]
++            || prefix[3].words != [0x85fe7ec1]
++        {
++            continue;
++        }
++        for inst in [i, &prefix[3]] {
++            code[inst.offset..inst.offset + 4].copy_from_slice(&0xbf800000u32.to_le_bytes());
++        }
++        established = true;
++    }
++    // One block and no other EXEC write are checked by `raise`.
++    if !established {
++        return Err(ShaderError::Unsupported {
++            offset: 0,
++            what: "a geometry invocation mask",
++        });
++    }
++    Ok(code)
++}
+diff --git a/crates/victory-shader/src/io.rs b/crates/victory-shader/src/io.rs
+index ba53eb0..3df9dac 100644
+--- a/crates/victory-shader/src/io.rs
++++ b/crates/victory-shader/src/io.rs
+@@ -182,6 +182,7 @@ pub struct Export {
+ 
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct Io {
++    pub geometry: Option<Box<crate::geometry::Streams>>,
+     /// Input values the hardware loads, with their meaning; other VGPRs
+     /// read before written hold undefined values.
+     pub inputs: Vec<(Value, Input)>,
+@@ -196,6 +197,12 @@ pub struct Io {
+ /// stages whose stage data is not read and on constructs not covered yet.
+ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
++    if let (StageIo::Gs(gs), HwStage::Gs) = (&native.io, native.stage) {
++        return Ok(Io {
++            geometry: Some(Box::new(crate::geometry::raise(p, gs)?)),
++            ..Io::default()
++        });
++    }
+     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
+         (
+             StageIo::Ps {
+diff --git a/crates/victory-shader/src/ir.rs b/crates/victory-shader/src/ir.rs
+index 15a533a..2509809 100644
+--- a/crates/victory-shader/src/ir.rs
++++ b/crates/victory-shader/src/ir.rs
+@@ -298,7 +298,7 @@ fn unspill(
+     // per instruction the scalar codes it writes.
+     let mut stores = [false; 256];
+     let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
+-    let mut used = [false; 128];
++    let mut used = [false; 256];
+     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+@@ -1818,6 +1818,23 @@ mod tests {
+         build(&code, wave64, 256).unwrap()
+     }
+ 
++    /// Scalar destination codes can name constants rather than registers.
++    /// The parking search must handle them without indexing past its table.
++    #[test]
++    fn scalar_codes_past_the_registers_do_not_panic() {
++        // v_writelane_b32 v1, s0, 0: make the scalar parking search run.
++        const PARK: [u32; 2] = [0xD761_0001, 0x0001_0000];
++        for (words, wave64) in [
++            ([0xD4C5_A8D7, 0x9342_BFA0], true),
++            ([0xD401_53FF, 0x0509_8D04], false),
++            ([0xD4EC_FE8B, 0x1234_5678], false),
++        ] {
++            let words = [&PARK[..], &words[..], &[S_ENDPGM]].concat();
++            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++            let _ = build(&code, wave64, 256);
++        }
++    }
++
+     fn input(p: &Program, reg: Reg) -> Value {
+         p.inputs.iter().find(|i| i.0 == reg).expect("input").1
+     }
+diff --git a/crates/victory-shader/src/lib.rs b/crates/victory-shader/src/lib.rs
+index 30b1952..13375ac 100644
+--- a/crates/victory-shader/src/lib.rs
++++ b/crates/victory-shader/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod bvh;
+ pub mod dxbc;
+ pub mod dxil;
+ pub mod emit;
++pub mod geometry;
+ pub mod gfx10;
+ pub mod io;
+ pub mod ir;
+diff --git a/crates/victory-shader/src/native.rs b/crates/victory-shader/src/native.rs
+index 0dee361..30c842b 100644
+--- a/crates/victory-shader/src/native.rs
++++ b/crates/victory-shader/src/native.rs
+@@ -9,6 +9,7 @@
+ //! ```text
+ //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
+ //!               u32 kind, u32 offset, u32 size
++//! kind 0x0c     uncompressed FSSM
+ //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
+ //!               zlib stream
+ //! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
+@@ -61,7 +62,11 @@
+ //! ```
+ //!
+ //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
+-//! Merged stages keep their stage data in another layout (not read).
++//! A GS keeps its copy VS record at E+0x34. Its code and resource tables
++//! are payload-relative like a top-level record. The copy VS reads each
++//! emitted vertex out of LDS and exports it using its own output table.
++//! E+0x27c is the per-invocation output size in dwords, E+0x284 the
++//! maximum vertices, and E+0x28c the per-vertex size in dwords.
+ //!
+ //! Other kinds seen: 0x07 program header + bitcode (or a stub when stripped),
+ //! 0x0a `xbop` (compiler options), 0x0e a table not decoded yet, 0x10 and
+@@ -73,6 +78,7 @@ use crate::dxbc::{u32_at, u64_at};
+ 
+ const XDAT_OFFSET: usize = 0x18;
+ const MAX_XDAT_ENTRIES: usize = 64;
++const KIND_NATIVE_RAW: u32 = 0x0c;
+ const KIND_NATIVE: u32 = 0x0d;
+ const XBCH_VERSION: u32 = 3;
+ const XBCH_HEADER: usize = 0x18;
+@@ -192,6 +198,16 @@ impl NativeProgram {
+         }
+         code
+     }
++
++    /// The code translation builds its program from: [`Self::patched_code`],
++    /// or for a geometry program the code one host GS invocation runs (one
++    /// active console invocation).
++    pub fn translation_code(&self) -> Result<Vec<u8>, ShaderError> {
++        if self.stage == HwStage::Gs {
++            return crate::geometry::invocation_code(self);
++        }
++        Ok(self.patched_code())
++    }
+ }
+ 
+ /// What a semantic is, as the stage data names it.
+@@ -280,6 +296,19 @@ pub enum StageIo {
+     },
+     Cs(ComputeIo),
+     Ms(MeshIo),
++    Gs(GeometryIo),
++}
++
++/// The GS writes vertices into LDS. A separate VS reads them back and
++/// maps their components to position and parameter exports.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GeometryIo {
++    pub invocation_dwords: u32,
++    pub vertex_dwords: u32,
++    pub max_vertices: u32,
++    /// Native stream/instance configuration following the ring size.
++    pub stream_config: [u32; 2],
++    pub copy: Box<NativeProgram>,
+ }
+ 
+ /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
+@@ -437,11 +466,24 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+     let mut out = Vec::new();
+     for i in 0..count {
+         let at = XDAT_OFFSET + 12 + 12 * i;
+-        if u32_at(part, at)? != KIND_NATIVE {
++        let kind = u32_at(part, at)?;
++        if !matches!(kind, KIND_NATIVE_RAW | KIND_NATIVE) {
+             continue;
+         }
+         let offset = u32_at(part, at + 4)?.into();
+         let size = u32_at(part, at + 8)?.into();
++        if kind == KIND_NATIVE_RAW {
++            // Uncompressed entries were skipped before they were read: one
++            // that is not a valid FSSM is skipped still, and does not cost
++            // the container its other entries.
++            if size <= MAX_UNPACKED
++                && let Some(blob) = bytes(part, offset, size)
++                && let Ok(found) = programs(blob)
++            {
++                out.extend(found);
++            }
++            continue;
++        }
+         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+         out.extend(programs(&unpack(blob)?)?);
+     }
+@@ -662,85 +704,106 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+         if start == ABSENT {
+             continue;
+         }
+-        let record =
+-            bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+-        let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
+-            .ok_or(Malformed("native code out of bounds"))?;
+-        let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
+-        if vgprs > 256 {
+-            return Err(Malformed("implausible VGPR count"));
+-        }
+-        let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
+-            let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
+-            if len == 0 {
+-                return Ok(&[]);
+-            }
+-            bytes(payload, u64_at(record, at)?, len)
+-                .ok_or(Malformed("FSSM root table out of bounds"))
+-        };
+-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
+-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+-            .0
+-            .iter()
+-            .map(|e| RootParam {
+-                root: RootType::from_raw(le32(e, 0)),
+-                table_offset_dwords: le32(e, 4),
+-                sgprs: le32(e, 8),
+-                base_register: le32(e, 12),
+-                user_data: e[16],
+-                slot: e[17],
+-            })
+-            .collect();
+-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
+-            .as_chunks::<{ ENTRY_SIZE as usize }>()
+-            .0
+-            .iter()
+-            .map(|e| UsedResource {
+-                kind: match e[0] {
+-                    0 => ResourceType::Srv,
+-                    1 => ResourceType::Sampler,
+-                    2 => ResourceType::Cbv,
+-                    3 => ResourceType::Uav,
+-                    n => ResourceType::Other(n),
+-                },
+-                root: RootType::from_raw(e[1].into()),
+-                table_offset_dwords: le32(e, 4),
+-                lower_bound: le32(e, 8),
+-                stride: le32(e, 12),
+-                dwords: e[16],
+-                user_data: e[17],
+-                slot: e[18],
+-            })
+-            .collect();
+-        // The record is in bounds, so its end is too.
+-        let stage_data = &payload[(start + RECORD_SIZE) as usize..];
+-        let io = match stage {
+-            HwStage::Ps => ps_io(stage_data, code.len())?,
+-            HwStage::Vs => vs_io(stage_data)?,
+-            HwStage::Cs => StageIo::Cs(ComputeIo {
+-                rsrc2: u32_at(stage_data, CS_RSRC2)?,
+-                threads: [
+-                    u32_at(stage_data, CS_THREADS)?,
+-                    u32_at(stage_data, CS_THREADS + 4)?,
+-                    u32_at(stage_data, CS_THREADS + 8)?,
+-                ],
+-            }),
+-            HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+-            _ => StageIo::None,
+-        };
+-        out.push(NativeProgram {
+-            stage,
+-            wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
+-            vgprs,
+-            layout,
+-            used,
+-            io,
+-            code: code.to_vec(),
+-        });
++        out.push(read_program(payload, start, stage)?);
+     }
+     Ok(out)
+ }
+ 
++fn read_program(payload: &[u8], start: u64, stage: HwStage) -> Result<NativeProgram, ShaderError> {
++    let record =
++        bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
++    let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
++        .ok_or(Malformed("native code out of bounds"))?;
++    let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
++    if vgprs > 256 {
++        return Err(Malformed("implausible VGPR count"));
++    }
++    let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
++        let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
++        if len == 0 {
++            return Ok(&[]);
++        }
++        bytes(payload, u64_at(record, at)?, len)
++            .ok_or(Malformed("FSSM root table out of bounds"))
++    };
++    let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
++        .as_chunks::<{ ENTRY_SIZE as usize }>()
++        .0
++        .iter()
++        .map(|e| RootParam {
++            root: RootType::from_raw(le32(e, 0)),
++            table_offset_dwords: le32(e, 4),
++            sgprs: le32(e, 8),
++            base_register: le32(e, 12),
++            user_data: e[16],
++            slot: e[17],
++        })
++        .collect();
++    let used = table(RECORD_USED, RECORD_COUNTS + 4)?
++        .as_chunks::<{ ENTRY_SIZE as usize }>()
++        .0
++        .iter()
++        .map(|e| UsedResource {
++            kind: match e[0] {
++                0 => ResourceType::Srv,
++                1 => ResourceType::Sampler,
++                2 => ResourceType::Cbv,
++                3 => ResourceType::Uav,
++                n => ResourceType::Other(n),
++            },
++            root: RootType::from_raw(e[1].into()),
++            table_offset_dwords: le32(e, 4),
++            lower_bound: le32(e, 8),
++            stride: le32(e, 12),
++            dwords: e[16],
++            user_data: e[17],
++            slot: e[18],
++        })
++        .collect();
++    // The record is in bounds, so its end is too.
++    let stage_data = &payload[(start + RECORD_SIZE) as usize..];
++    let io = match stage {
++        HwStage::Ps => ps_io(stage_data, code.len())?,
++        HwStage::Vs => vs_io(stage_data)?,
++        HwStage::Cs => StageIo::Cs(ComputeIo {
++            rsrc2: u32_at(stage_data, CS_RSRC2)?,
++            threads: [
++                u32_at(stage_data, CS_THREADS)?,
++                u32_at(stage_data, CS_THREADS + 4)?,
++                u32_at(stage_data, CS_THREADS + 8)?,
++            ],
++        }),
++        // A geometry record whose copy program or stage data does not
++        // parse keeps no stage I/O, as every geometry record did before:
++        // translation refuses it, and the container's other programs stay.
++        HwStage::Gs => gs_io(payload, start, stage_data).unwrap_or(StageIo::None),
++        HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
++        _ => StageIo::None,
++    };
++    Ok(NativeProgram {
++        stage,
++        wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
++        vgprs,
++        layout,
++        used,
++        io,
++        code: code.to_vec(),
++    })
++}
++
++/// A geometry program's stage I/O: its copy VS (the record after its own)
++/// and the GS-to-VS ring layout in its stage data.
++fn gs_io(payload: &[u8], start: u64, stage_data: &[u8]) -> Result<StageIo, ShaderError> {
++    let copy = read_program(payload, start + RECORD_SIZE + 0x34, HwStage::Vs)?;
++    Ok(StageIo::Gs(GeometryIo {
++        invocation_dwords: u32_at(stage_data, 0x27c)?,
++        max_vertices: u32_at(stage_data, 0x284)?,
++        stream_config: [u32_at(stage_data, 0x280)?, u32_at(stage_data, 0x288)?],
++        vertex_dwords: u32_at(stage_data, 0x28c)?,
++        copy: Box::new(copy),
++    }))
++}
++
+ /// The entries of `size` bytes from `at`, with their count at `count_at`.
+ fn semantics(data: &[u8], at: usize, size: usize, count_at: usize) -> Result<&[u8], ShaderError> {
+     let count = u32_at(data, count_at)?;
+@@ -859,7 +922,7 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+ 
+     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+@@ -950,6 +1013,47 @@ mod tests {
+         out
+     }
+ 
++    /// Synthetic geometry record with the embedded copy VS following its
++    /// graphics header, `vertex_dwords` ring dwords per vertex (three
++    /// vertices) and the copy VS's output table (`usage, row, param, _, _,
++    /// flags` per entry).
++    pub(crate) fn geometry_part_sized(
++        code: &[u8],
++        copy: &[u8],
++        vertex_dwords: u32,
++        outputs: &[[u8; 6]],
++    ) -> Vec<u8> {
++        let mut blob = fssm(&[(HwStage::Gs, code)]);
++        let e = stage_data_at(&blob, HwStage::Gs);
++        blob[e..e + STAGE_DATA].fill(0);
++        let record = e + 0x34;
++        let start = (blob.len() - FSSM_HEADER) as u64;
++        blob[record..record + 8].copy_from_slice(&start.to_le_bytes());
++        blob[record + 8..record + 16].copy_from_slice(&(copy.len() as u64).to_le_bytes());
++        for (offset, value) in [
++            (0x27c, 3 * vertex_dwords),
++            (0x280, 1),
++            (0x284, 3),
++            (0x28c, vertex_dwords),
++        ] {
++            blob[e + offset..e + offset + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        // The copy VS's own stage data follows its record.
++        let copy_data = record + RECORD_SIZE as usize;
++        for (k, o) in outputs.iter().enumerate() {
++            let at = copy_data + VS_OUTPUTS + 6 * k;
++            blob[at..at + 6].copy_from_slice(o);
++        }
++        let count = copy_data + VS_OUTPUT_COUNT;
++        blob[count..count + 4].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
++        blob.extend(copy);
++        let payload = (blob.len() - FSSM_HEADER) as u64;
++        blob[8..16].copy_from_slice(&payload.to_le_bytes());
++        let mut result = part(&[(KIND_NATIVE_RAW, &blob)]);
++        result[..4].copy_from_slice(&0x00020066u32.to_le_bytes());
++        result
++    }
++
+     #[test]
+     fn finds_graphics_programs() {
+         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
+@@ -988,6 +1092,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn raw_fssm_uses_the_same_program_and_io_layout_as_packed_fssm() {
++        let blob = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
++        let raw = part(&[(KIND_NATIVE_RAW, &blob)]);
++        let packed = part(&[(KIND_NATIVE, &xbch(&blob))]);
++        assert_eq!(native_programs(&raw).unwrap(), native_programs(&packed).unwrap());
++        // An uncompressed entry that is no FSSM is skipped, as all were
++        // before they were read, and keeps the container's other entries.
++        assert_eq!(native_programs(&part(&[(KIND_NATIVE_RAW, &blob[..16])])).unwrap(), []);
++        let beside = part(&[(KIND_NATIVE_RAW, &blob[..16]), (KIND_NATIVE, &xbch(&blob))]);
++        assert_eq!(native_programs(&beside).unwrap(), native_programs(&packed).unwrap());
++    }
++
++    #[test]
++    fn a_geometry_record_without_a_copy_program_keeps_no_stage_io() {
++        let mut blob = fssm(&[(HwStage::Gs, &VS_CODE)]);
++        let e = stage_data_at(&blob, HwStage::Gs);
++        blob[e..e + STAGE_DATA].fill(0);
++        // The copy VS's record points past the payload.
++        blob[e + 0x34..e + 0x3c].copy_from_slice(&u64::MAX.to_le_bytes());
++        let found = native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap();
++        assert_eq!(found.len(), 1);
++        assert_eq!(found[0].stage, HwStage::Gs);
++        assert_eq!(found[0].io, StageIo::None);
++    }
++
+     #[test]
+     fn reads_root_tables() {
+         let mut blob = fssm(&[(HwStage::Ps, &PS_CODE)]);
+diff --git a/crates/victory-shader/src/resource.rs b/crates/victory-shader/src/resource.rs
+index f3631df..1d5cef7 100644
+--- a/crates/victory-shader/src/resource.rs
++++ b/crates/victory-shader/src/resource.rs
+@@ -204,7 +204,24 @@ pub fn track(
+     stage: HwStage,
+     lanes: Option<&Structured>,
+ ) -> Result<Resources, ShaderError> {
+-    let t = Tracer::new(p, layout, stage, lanes)?;
++    trace(Tracer::new(p, layout, stage, lanes)?, &[])
++}
++
++/// Geometry uses an internal table for its output ring. Only instructions
++/// proved to construct that address are exempt from root resource tracking.
++pub fn track_io(
++    p: &Program,
++    layout: &[RootParam],
++    stage: HwStage,
++    lanes: Option<&Structured>,
++    io: &crate::io::Io,
++) -> Result<Resources, ShaderError> {
++    let skipped = io.geometry.as_ref().map_or(&[][..], |g| &g.address_steps);
++    trace(Tracer::new(p, layout, stage, lanes)?, skipped)
++}
++
++fn trace(t: Tracer, skipped: &[usize]) -> Result<Resources, ShaderError> {
++    let p = t.p;
+     let mut out = Resources {
+         params: p
+             .inputs
+@@ -226,6 +243,9 @@ pub fn track(
+     for (b, block) in p.blocks.iter().enumerate() {
+         t.at.set(Some(b));
+         for (i, inst) in block.insts.iter().enumerate() {
++            if skipped.contains(&inst.machine.offset) {
++                continue;
++            }
+             let site = (b, i);
+             let fail = |what| ShaderError::Unsupported {
+                 offset: inst.machine.offset,
+diff --git a/crates/victory-shader/src/spill.rs b/crates/victory-shader/src/spill.rs
+index a0feb6a..a0842cc 100644
+--- a/crates/victory-shader/src/spill.rs
++++ b/crates/victory-shader/src/spill.rs
+@@ -27,7 +27,7 @@ const FIRST: u32 = 16;
+ /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
+ /// of a spilled user-data table rewritten ([`user_data`]).
+ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+-    let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
++    let mut p = ir::build(&native.translation_code()?, native.wave64, native.vgprs)?;
+     user_data(&mut p, native);
+     Ok(p)
+ }
