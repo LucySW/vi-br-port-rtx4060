@@ -1,0 +1,92 @@
+[
+  {
+    "id": "frame-time",
+    "order": 1,
+    "area": "30 FPS renderizados e frame pacing",
+    "state": "medir",
+    "evidence": "Duas passagens de 60 s, mesma release e fila de PSO zerada nas amostras. O avanço mediu 16,69 e 15,98 FPS com cerca de 10 mil draws e 10,57/15,44 ms por quadro esperando a GPU ao encerrar trabalho em voo. Os contadores de leitura apontam fills de upload. A proporção elegível para redirecionamento é desconhecida.",
+    "next": "Instrumentar a decisão de card_steps/copied_read. Medir por envio o motivo da recusa, origem/destino, cobertura e tempo de espera. Reproduzir backing igual/diferente e sobreposição parcial antes de adaptar df01b38 e 44a942b. Ambos falharam no git apply --check.",
+    "sources": [
+      "https://github.com/Biskwit/VIctory-reloaded/commit/c214714b699425d9060c9ace8dd8ee01a381a9ab",
+      "https://github.com/LooperSalty/AnyXboxX",
+      "https://github.com/TaynanGT/Vice-Tay",
+      "https://github.com/TaynanGT/Vice-Tay/commit/44a942b",
+      "https://github.com/TaynanGT/Vice-Tay/commit/df01b38",
+      "https://github.com/TaynanGT/Vice-Tay/pull/374"
+    ],
+    "pattern": "(?i)frame.?time|frame pacing|copy.back|submit|submission|memory.stack|overlap|frame report|replay"
+  },
+  {
+    "id": "texturas-vram",
+    "order": 2,
+    "area": "Texturas incompletas, decoração e VRAM de 8 GB",
+    "state": "medir",
+    "evidence": "As leituras DXGI antecederam as duas janelas e mostraram cerca de 5,2 GB de uso local. O pico de orçamento e a residência durante o avanço ainda precisam de amostragem sincronizada. Clamp de mip já exercitado em GPU.",
+    "next": "Amostrar local/compartilhada e desalocações no trecho com movimento. Se houver pressão, classificar por tipo com a abordagem do cool_fox #146 e verificar mips/pele em reaparição.",
+    "sources": [
+      "https://github.com/DoubleGhosty/cool_fox/pull/144",
+      "https://github.com/DoubleGhosty/cool_fox/pull/146",
+      "https://github.com/fxceless/victory-fork/commit/2eade68cade9b2f8cd2511cc97328e83f58508c3",
+      "https://github.com/fxceless/victory-fork/issues/898",
+      "https://github.com/fxceless/victory-fork/pull/1264",
+      "https://github.com/voidopcode/vilocity"
+    ],
+    "pattern": "(?i)texture|bcpack|bc7|decoration|mip|vram|memory budget|long.session memory|residenc"
+  },
+  {
+    "id": "sombras-agua",
+    "order": 3,
+    "area": "Sombras, reflexos e água",
+    "state": "validar_visual",
+    "evidence": "A água pareada passou na matriz e removeu os blocos em duas aberturas e após girar a câmera. O A/B estacionário mediu 22,41 / 22,37 FPS.",
+    "next": "Validar o barco e água subaquática quando houver checkpoint ou rota comparável. Preservar o shader pareado como controle visual.",
+    "sources": [
+      "https://github.com/LucySW/vi-br-port-rtx4060/blob/180c8b1/VALIDACAO.md",
+      "https://github.com/Marvisak/VIctory/issues/201",
+      "https://github.com/Marvisak/VIctory/pull/1762",
+      "https://github.com/trustno1-coder/VIctory-NVIDIA/pull/221"
+    ],
+    "pattern": "(?i)shadow|fulladaptive|water_tile_slots|transmissionvolumetrics|reflection|pre.exposure|water light|underwater"
+  },
+  {
+    "id": "materiais-pele",
+    "order": 4,
+    "area": "Pele, rosto e materiais",
+    "state": "testar",
+    "evidence": "Vilocity descreve teste de leitura e gravação em GPU para preservar os bits R16_UINT que alimentam a deformação facial, proveniente do PR #927.",
+    "next": "Checar se o mesmo caminho está presente no commit local e se o erro observado é o da deformação ou o da textura da pele. Adaptar só se o teste local reproduzir o caso.",
+    "sources": [
+      "https://github.com/fxceless/victory-fork/pull/927",
+      "https://github.com/voidopcode/vilocity",
+      "https://github.com/dudegio/Neptune-GDeflate"
+    ],
+    "pattern": "(?i)r16_uint|face.fix|facial|deformation|skinned|skin tone|rainbow skin|typed buffer"
+  },
+  {
+    "id": "geometria",
+    "order": 5,
+    "area": "Geometria — estágios reais em materiais",
+    "state": "validar_visual",
+    "evidence": "A build local e6a3581 emitiu, validou e criou 195/195 PSOs na RTX 4060, com VS/PS auxiliares. Os dois desenhos sintéticos coincidiram integralmente com DXC na GPU e no WARP. A matriz manteve 52/52 BVH e as sombras e água.",
+    "next": "Localizar um pipeline capturado com GS real e comparar a cobertura com seus estágios vizinhos. O catálogo da varanda contém 83.566 pipelines e nenhum com GS. Para os draws omitidos ali, identificar os motivos e estágios usados.",
+    "sources": [
+      "https://github.com/Marvisak/VIctory/commit/0d45a59e5d2c080b51a59dc01b351b93f31e06c6",
+      "https://github.com/Marvisak/VIctory/pull/1315"
+    ],
+    "pattern": "(?i)gs_voxelizegeneric|geometry programs?|geometry shader|geometry-stage|geometry ring|stream[- ]out|single.stream triangle"
+  },
+  {
+    "id": "bvh-wave32",
+    "order": 6,
+    "area": "BVH Wave32 — piso de regressão de 52 pipelines",
+    "state": "concluido",
+    "evidence": "Adaptado lane_uniform em crates/victory-shader/src/emit/lower.rs (ds_read de endereco uniforme + limite de dwords em Operand::Vector e Operand::Scalar). Validar-Candidata.ps1 atingiu 52/52 no XboxBvhBuilder.dll sem WAVE64-RETRY, mantendo 5/5 sombras nos 4 perfis e 1/1 agua. Teste de readback na GPU wave64_multiwave_lds_uniform_readfirstlane_matches_cpu_reference_on_gpu validou 9 contagens parciais bit a bit contra a CPU.",
+    "next": "Manter piso de 52/52 em Validar-Candidata.ps1 e verificar ausencia dos 3 avisos de compute shader no boot do jogo.",
+    "sources": [
+      "https://github.com/DexNom/VIctory/pull/64",
+      "https://github.com/fxceless/victory-fork/pull/854",
+      "https://github.com/trustno1-coder/VIctory-NVIDIA/pull/403"
+    ],
+    "pattern": "(?i)bvh|gpurt|dispatchx|prefix sum|readfirstlane|collecttriangles"
+  }
+]

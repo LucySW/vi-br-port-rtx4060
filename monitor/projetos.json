@@ -1,0 +1,39 @@
+{
+  "repositories": [
+    {"repo":"edsuuu/VI-BR-PORT","tier":1,"focus":"Base local, DXIL, NVIDIA 8 GB","pulls":[7,8]},
+    {"repo":"fxceless/victory-fork","tier":1,"focus":"Wave32, BVH, água, descritores e orçamento de VRAM","pulls":[854,927,1261,1264,1397,1422,1500]},
+    {"repo":"trustno1-coder/VIctory-NVIDIA","tier":1,"focus":"BVH e coleta de triângulos em NVIDIA","pulls":[221,388,403]},
+    {"repo":"Keel62155/VIctoryUnified","tier":1,"focus":"Comparador em RTX 4060 desktop 8 GB"},
+    {"repo":"Marvisak/VIctory","tier":1,"focus":"Upstream, geometria, formatos e DXIL","pulls":[1065,1315,1762,1971,2027,2404,2472,2993,3111]},
+    {"repo":"Biskwit/VIctory-reloaded","tier":1,"focus":"Replay, testes e custo de submissão"},
+    {"repo":"voidopcode/vilocity","tier":1,"focus":"NVIDIA, correção de faces e diagnóstico de textura"},
+    {"repo":"soldsawn/victory-nvidia-8gb","tier":1,"focus":"VRAM e leitura de texturas em NVIDIA 8 GB"},
+    {"repo":"LooperSalty/AnyXboxX","tier":2,"focus":"Windows, cache e throughput do runtime derivado de VIctory"},
+    {"repo":"TaynanGT/Vice-Tay","tier":2,"focus":"Sobreposição CPU/GPU e cópias de memória"},
+    {"repo":"KevinPratap/ApexVI","tier":2,"focus":"Texturas e orçamento de GPU de 6–8 GB"},
+    {"repo":"DexNom/VIctory","tier":2,"focus":"GPURT, compute e Wave32","pulls":[61,64]},
+    {"repo":"stellarr-studio/kelvaroq","tier":2,"focus":"Memória e equivalência Wave64 em Wave32"},
+    {"repo":"brcly/TuxBox","tier":2,"focus":"Testes de semântica de shader e readback"},
+    {"repo":"xcl-dev/xcl","tier":2,"focus":"Implementação independente e limites gráficos","pulls":[2057]},
+    {"repo":"DoubleGhosty/cool_fox","tier":2,"focus":"Residência de texturas e relatos em RTX 4060"},
+    {"repo":"readmet3xt-lab/foxhound","tier":2,"focus":"Custo de submissão, NVIDIA e upscaling"},
+    {"repo":"Dolberthi/neptune-dolberth-nvidia-8gb","tier":2,"focus":"Configuração NVIDIA 8 GB, VRAM e FSR"},
+    {"repo":"PastiiJay/klbf-lab","tier":2,"focus":"Metodologia de benchmark e identificação de frame generation"},
+    {"repo":"ZigZagBoi1/ScarlettPort","tier":2,"focus":"Mistura e texturas com mips sob demanda"},
+    {"repo":"uiliannn/VItoriaBr","tier":2,"focus":"Limites de memória e lançador 1080p"},
+    {"repo":"Dathinel/victory-4gb","tier":2,"focus":"Residência de texturas no bake em NVIDIA e diagnóstico de pele"},
+    {"repo":"realblastex/flamingo","tier":2,"focus":"Medições da missão do barco e gargalos em NVIDIA"}
+  ],
+  "issueFeeds":["DoubleGhosty/cool_fox","edsuuu/VI-BR-PORT","fxceless/victory-fork","trustno1-coder/VIctory-NVIDIA","TaynanGT/Vice-Tay","LooperSalty/AnyXboxX","voidopcode/vilocity"],
+  "discovery": [
+    {"name":"CGBJ e NotNozy","url":"https://portwatch.online/","reason":"Acompanhar anúncios públicos verificáveis. Builds privadas sem Git acessível."},
+    {"name":"Belobug","url":"https://github.com/Belobug/VIctory-Belobug-AMD","reason":"Repositório inacessível na última verificação. Conferir publicação pública do autor."},
+    {"name":"GTA VI PC Race","url":"https://vuyp.github.io/gta6-pc-race/","reason":"Descobrir fontes. Conferir números e mudanças no repositório do autor."},
+    {"name":"Live enviada pelo usuário","url":"https://youtu.be/9sI-gn18mNE","reason":"Descobrir nomes e PRs, com confirmação independente na fonte."},
+    {"name":"i95","url":"https://github.com/DesignWithTommy/i95-GTA6-PC-Launcher","reason":"Descobrir runtimes. O catálogo usa um ranking de terceiros."},
+    {"name":"CGBJ-VIctory de JordanFromIT","url":"https://github.com/JordanFromIT/CGBJ-VIctory","reason":"Fonte histórica de Linux/Proton, indisponível na consulta direta anterior."},
+    {"name":"Importador ztrx","url":"https://github.com/LilBigJP/ztrx-ps5-save-import/","reason":"Ferramenta de saves para consultar quando houver trabalho de compatibilidade do checkpoint."},
+    {"name":"Neptune-GDeflate","url":"https://github.com/dudegio/Neptune-GDeflate","reason":"Referência de streaming e deformação facial. A consulta Git pública falhou; acompanhar o endereço oficial."},
+    {"name":"Vertex","url":"https://github.com/proneonn/Vertex","reason":"Referência de controles e testes de deformação facial. A consulta Git pública falhou."}
+  ]
+}

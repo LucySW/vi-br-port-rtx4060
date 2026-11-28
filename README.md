@@ -18,3 +18,9 @@ O executável fica em `../vi-br-port-fonte/target/release/victory.exe`. Use `-So
 - `0002-agua-wave-pareada.patch` adiciona tradução em wave pareada e seleção por hash, com testes. A opção permanece desligada até ser configurada. Para o experimento da água, use apenas `VICTORY_WAVE_PAIRED_FOR=5dc3b25986622949`. Separe os caches das execuções com e sem essa opção.
 
 Consulte [VALIDACAO.md](VALIDACAO.md) para os resultados e as condições dos testes. A licença dos patches é GPL-3.0-or-later, seguindo o projeto de origem. Os créditos e as revisões das principais mudanças estão em [ORIGEM.md](ORIGEM.md). [Texto da licença](LICENSE)
+
+## Desenvolvimento e resultados
+
+A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. Em duas repetições com o mesmo checkpoint, o avanço mediu 16,69 e 15,98 FPS. A prioridade atual é identificar esperas evitáveis no preenchimento de buffers. A auditoria acompanha mudanças em forks e o monitor mantém o cursor local entre coletas.
+
+[Percurso e limites](PERCURSO.md) · [Critérios de decisão](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)
