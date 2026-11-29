@@ -31,3 +31,5 @@ cargo test -p victory-hle --lib xmem::tests -- --test-threads=1
 ## Fita de entrada para benchmark
 
 [padtape-benchmark.patch](padtape-benchmark.patch) — implementação isolada, inspirada em VIctory-NVIDIA 1082df39, com captura do controle virtual e reprodução exclusiva por relógio monotônico. [Protocolo, testes e resultado A/A](PADTAPE.md). Mecanismo aprovado em duas reproduções reais; equivalência de cena rejeitada. Não usar para comparação de desempenho até qualificar início e trajetória.
+
+A [porta visual](PORTA-VISUAL.md) passa a ser obrigatória para novas sessões PADTAPE; as instruções e resultados anteriores são históricos.

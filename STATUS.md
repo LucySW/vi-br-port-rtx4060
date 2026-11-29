@@ -53,3 +53,7 @@ Consulte [AUDITORIA-APROFUNDADA-2026-11-29.md](AUDITORIA-APROFUNDADA-2026-11-29.
 ## Progresso da reprodução de entradas
 
 [Experimento PADTAPE](experimentos/PADTAPE.md): release isolada 8585446b, 15 testes GameInput e 19 testes de monitor aprovados. Gravação real e dois replays consumiram a mesma fita integralmente, sem eventos colapsados (atrasos máximos 8 e 6 ms). A/A rejeitado por câmera/pose inicial e deriva de draws de 6,66% na janela. Próxima prioridade P0: porta de início baseada em estado visual de exploração, fora da câmera de inatividade, com pontos intermediários de validação. Não iniciar comparação de bases com essa fita ainda; referência ffbc3bf2 intacta.
+
+## Porta visual (29/11)
+
+[PORTA-VISUAL.md](experimentos/PORTA-VISUAL.md): porta antes de go e dois marcos intermediários implementados; validação offline rejeitou a divergência de enquadramento do piloto. Comparação entre bases continua bloqueada até obter uma âncora de exploração efetivamente verificada e dois replays qualificados. Nenhuma nova build ou partida nesta etapa.

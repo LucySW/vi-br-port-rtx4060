@@ -61,3 +61,7 @@ Publicar somente documentação, scripts próprios e patches de código com proc
 ## Progresso P0 — fita de entrada
 
 [Resultado PADTAPE](experimentos/PADTAPE.md): gravação e reprodução de controles validadas no runtime, inclusive duas partidas reais. O A/A não qualificou por diferenças na cena inicial/final e na carga, apesar de fita e configurações idênticas. O próximo experimento é normalizar o estado jogável e condicionar o início a marcos visuais/pose, registrando pontos intermediários. Só depois repetir o A/A e comparar bases. Não repetir às cegas a janela da varanda com câmera de inatividade.
+
+### Retomada após o piloto PADTAPE
+
+Porta visual e marcos intermediários implementados; ver [protocolo](experimentos/PORTA-VISUAL.md). Obter uma âncora de exploração com resposta real ao controle e executar gravação e dois replays. Não repetir o piloto de varanda como se fosse gameplay validado. Comparação de bases só após qualificação; usar E: para novos caches, preservar C: e referência.

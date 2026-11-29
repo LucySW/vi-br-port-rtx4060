@@ -24,6 +24,9 @@ param(
     [ValidateSet('Off','Record','Replay')] [string] $TapeMode = 'Off',
     [string] $TapePath,
     [string[]] $TapePulse = @(),
+    [string] $GateManifest,
+    [string] $GatePython,
+    [ValidateRange(5,90)] [int] $GateTimeout = 30,
     [ValidatePattern('^(Enter|Esc|Tab|Back|Up|Down|Left|Right|[A-Z0-9])$')] [string[]] $PreparacaoTeclas = @(),
     [ValidateRange(5, 180)] [int] $Segundos = 24
 )
@@ -42,7 +45,15 @@ if ($SondarAos | Where-Object { $_ -ge $AtrasoCena - 2 }) {
 if ($TrajetoCurto -and ($Segundos -ne 60 -or $Aquecer)) {
     throw 'O trajeto usa três trechos de 20 segundos com cache previamente aquecido.'
 }
+if ($TapeMode -eq 'Off' -and ($GateManifest -or $GatePython)) { throw 'Porta visual requer fita.' }
 if ($TapeMode -ne 'Off') {
+    if (!$GateManifest -or !$GatePython) { throw 'Fita requer -GateManifest e -GatePython (ancora de exploracao verificada). ' }
+    $GateManifest = (Resolve-Path -LiteralPath $GateManifest).Path
+    $GatePython = (Resolve-Path -LiteralPath $GatePython).Path
+    $gateTool = Join-Path $PSScriptRoot 'Porta-Visual.py'
+    $gateCheck = & $GatePython -B $gateTool $GateManifest | ConvertFrom-Json -AsHashtable
+    if ($LASTEXITCODE -or !$gateCheck.pass -or $gateCheck.size[0] -ne 1560 -or $gateCheck.size[1] -ne 780) { throw 'Ancora visual invalida ou dimensoes diferentes de 1560x780.' }
+    if ($Segundos -lt 8) { throw 'Fita com marcos intermediarios requer >=8 s.' }
     if ($Experimento -ne 'MAPEAMENTO' -or $Aquecer -or $TrajetoCurto -or $PreparacaoTeclas.Count -or $SondarAos.Count -or !$TapePath -or $Segundos -ge 179) { throw 'Fita requer rodada fixa MAPEAMENTO, duração <179 s, sem outras entradas.' }
     $TapePath = [IO.Path]::GetFullPath($TapePath)
     if ($TapeMode -eq 'Replay') {
@@ -287,13 +298,58 @@ foreach ($round in $Rodadas) {
         $waitMs = [math]::Max(0, [int](($start - [DateTimeOffset]::UtcNow).TotalMilliseconds) - 900)
         Start-Sleep -Milliseconds $waitMs
         $captureWidth = if ($Experimento -in 'AGUA','LOCALLIGHTS') { 1920 } else { 1560 }
-        Save-Scene $game (Join-Path $attempt 'varanda-antes.png') $captureWidth
+        $gateEvidence = $null
+        if ($TapeMode -eq 'Off') { Save-Scene $game (Join-Path $attempt 'varanda-antes.png') $captureWidth }
+        else {
+            $gateDir = Join-Path $attempt 'visual-gate'
+            [void][IO.Directory]::CreateDirectory($gateDir)
+            $limit = [DateTimeOffset]::UtcNow.AddSeconds($GateTimeout)
+            $samples = [Collections.Generic.List[object]]::new()
+            $consecutive = 0
+            $previousAt = [DateTimeOffset]::MinValue
+            $approved = $null
+            while ([DateTimeOffset]::UtcNow -lt $limit -and !$game.HasExited) {
+                if ([VictoryBenchmarkWindow]::GetForegroundWindow() -ne $game.MainWindowHandle) {
+                    $consecutive=0; Start-Sleep -Milliseconds 250; continue
+                }
+                $shot = Join-Path $gateDir ('sample-{0:D3}.png' -f ($samples.Count+1))
+                Save-Scene $game $shot 1560 780
+                $captured=[DateTimeOffset]::UtcNow
+                $report = $null
+                if (Test-Path -LiteralPath $shot) {
+                    $report = & $GatePython -B $gateTool $GateManifest $shot | ConvertFrom-Json -AsHashtable
+                    $gateExit=$LASTEXITCODE
+                    if ($gateExit -gt 1) { throw "Erro da porta visual: $($report.error)" }
+                }
+                $fresh = ([DateTimeOffset]::UtcNow-$captured).TotalMilliseconds -le 1200
+                $sameManifest = $report -and $report.anchorManifestSha256 -eq $gateCheck.anchorManifestSha256
+                $good = $report -and $report.pass -and $fresh -and $sameManifest -and ([VictoryBenchmarkWindow]::GetForegroundWindow() -eq $game.MainWindowHandle)
+                if ($good) {
+                    if (($captured-$previousAt).TotalMilliseconds -gt 2500) { $consecutive=0 }
+                    $consecutive++
+                    $previousAt=$captured
+                } else { $consecutive=0 }
+                $samples.Add([ordered]@{file=[IO.Path]::GetFileName($shot);capturedAt=$captured.ToString('o');report=$report;accepted=[bool]$good})
+                if ($consecutive -ge 2) {
+                    $approved=$shot
+                    Copy-Item -LiteralPath $approved -Destination (Join-Path $attempt 'varanda-antes.png')
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+            $gateEvidence=[ordered]@{schema=1;passed=[bool]$approved;manifestPath=$GateManifest;anchorManifestSha256=$gateCheck.anchorManifestSha256;anchorImageSha256=$gateCheck.anchorImageSha256;approvedFile=if($approved){[IO.Path]::GetFileName($approved)}else{$null};samples=@($samples.ToArray())}
+            [IO.File]::WriteAllText((Join-Path $attempt 'porta-visual.json'),($gateEvidence|ConvertTo-Json -Depth 10)+[char]10)
+            if (!$approved) { throw 'Porta visual rejeitada: fita nao iniciou; preserve esta tentativa.' }
+        }
         $tapeSummary = $null
         $pulseIndex = 0
         if ($TapeMode -ne 'Off') {
             if (!$focusedAtScene -or !(Test-Path -LiteralPath (Join-Path $run.tapeControl 'ready')) -or (Test-Path -LiteralPath (Join-Path $run.tapeControl 'error')) -or (Test-Path -LiteralPath $run.inputFile)) { throw 'Fita não está pronta, foco ausente ou entrada pendente.' }
             $waitMs = [math]::Max(0,[int](($start-[DateTimeOffset]::UtcNow).TotalMilliseconds))
             if($waitMs){Start-Sleep -Milliseconds $waitMs}
+            $lastSample=$gateEvidence.samples[-1]
+            if (([DateTimeOffset]::UtcNow-[DateTimeOffset]::Parse($lastSample.capturedAt)).TotalMilliseconds -gt 1500 -or
+                [VictoryBenchmarkWindow]::GetForegroundWindow() -ne $game.MainWindowHandle) { throw 'Ultimo marco visual expirou ou perdeu foco.' }
             [IO.File]::WriteAllText((Join-Path $run.tapeControl 'go.tmp'),'')
             [IO.File]::Move((Join-Path $run.tapeControl 'go.tmp'),(Join-Path $run.tapeControl 'go'))
             $gateLimit = [DateTimeOffset]::UtcNow.AddSeconds(5)
@@ -308,6 +364,10 @@ foreach ($round in $Rodadas) {
             $window = Get-Content -LiteralPath $windowPath -Raw | ConvertFrom-Json -AsHashtable
             $window.start = $start.ToString('o')
             $window.tapeMode = $TapeMode
+            $window.gateManifestSha256 = $gateEvidence.anchorManifestSha256
+            $gateEvidence.activeAt = $start.ToString('o')
+            $gateEvidence.approvedToActiveMs=($start-[DateTimeOffset]::Parse($gateEvidence.samples[-1].capturedAt)).TotalMilliseconds
+            [IO.File]::WriteAllText((Join-Path $attempt 'porta-visual.json'),($gateEvidence|ConvertTo-Json -Depth 10)+[char]10)
             [IO.File]::WriteAllText($windowPath,($window|ConvertTo-Json -Depth 6)+[char]10)
         }
         $focusSamples = 0
@@ -316,6 +376,9 @@ foreach ($round in $Rodadas) {
         $until = $start.AddSeconds($Segundos)
         $events = [Collections.Generic.List[object]]::new()
         $nextPulse = 20
+        $milestones = [Collections.Generic.List[object]]::new()
+        $milestoneOffsets=@([math]::Floor($Segundos/3),[math]::Floor($Segundos*2/3))
+        $milestoneIndex=0
         while ([DateTimeOffset]::UtcNow -lt $until -and !$game.HasExited) {
             if ([DateTimeOffset]::UtcNow -ge $start) {
                 $focusSamples++
@@ -329,6 +392,18 @@ foreach ($round in $Rodadas) {
                         process = (Get-Process -Id $foregroundPid -ErrorAction SilentlyContinue).ProcessName
                         sameProcess = $foregroundPid -eq $game.Id
                     })
+                }
+                if ($TapeMode -ne 'Off' -and $milestoneIndex -lt $milestoneOffsets.Count -and
+                    ([DateTimeOffset]::UtcNow-$start).TotalSeconds -ge $milestoneOffsets[$milestoneIndex]) {
+                    $offset=$milestoneOffsets[$milestoneIndex]
+                    $name='marco-{0:D3}.png' -f [int]$offset
+                    $before=[DateTimeOffset]::UtcNow
+                    if ($foreground -eq $game.MainWindowHandle) {
+                        Save-Scene $game (Join-Path $attempt $name) 1560 780
+                    }
+                    $after=[DateTimeOffset]::UtcNow
+                    $milestones.Add([ordered]@{file=$name;targetSeconds=$offset;beforeMs=($before-$start).TotalMilliseconds;afterMs=($after-$start).TotalMilliseconds})
+                    $milestoneIndex++
                 }
                 if ($TapeMode -eq 'Record' -and $pulseIndex -lt $pulses.Count -and ([DateTimeOffset]::UtcNow-$start).TotalSeconds -ge $pulses[$pulseIndex].at) {
                     if (Test-Path -LiteralPath $run.inputFile) { throw 'Entrada de gravação pendente.' }
@@ -359,6 +434,7 @@ foreach ($round in $Rodadas) {
                 if($game.HasExited -or [DateTimeOffset]::UtcNow -gt $doneLimit -or (Test-Path -LiteralPath (Join-Path $run.tapeControl 'error'))){throw 'Fita não terminou corretamente.'}
                 Start-Sleep -Milliseconds 20
             }
+            [IO.File]::WriteAllText((Join-Path $attempt 'marcos-fita.json'),($milestones.ToArray()|ConvertTo-Json -Depth 5)+[char]10)
             $tapeSummary = [ordered]@{}
             Get-Content -LiteralPath (Join-Path $run.tapeControl 'done') | ForEach-Object { $k,$v=$_ -split '=',2; $tapeSummary[$k]=$v }
             $tapeSummary.sha256=(Get-FileHash -LiteralPath $TapePath).Hash.ToLowerInvariant()
