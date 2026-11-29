@@ -51,7 +51,9 @@ Primeiro comparar referência original com A (paridade); fazer A/A qualificado s
 
 Preservar os dois caches aquecidos existentes em work/revisao-estrategica-20261128/jogo-ab-locallights-controlado, respectivamente cache e cache-locallights-pareada. A próxima execução usa apenas a água vs água + LocalLights, mesma build, mesmo save, mesma duração, same/runs desligados e uma thread; comparar --mode wave. A câmera fixa permite uma triagem de desempenho; comparação visual de iluminação e segunda cena são necessárias para promoção. Não somar o ganho do passe em replay com outros ganhos teóricos. Não executar duas sessões de jogo simultaneamente.
 
-## Próximos passos ordenados
+## Próximos passos históricos (antes da revisão estratégica)
+
+A ordem vigente é a do [ROADMAP.md](ROADMAP.md). A matriz e o protocolo acima continuam válidos; a comparação com outras bases e a qualificação de integridade foram antecipadas.
 
 1. Paridade da candidata com ambas as flags desligadas. Se falhar identidade, foco, imagem ou carga, corrigir bancada e repetir; se paridade qualificada mas piorar acima da dispersão, investigar diferença de build antes de ligar flags.
 2. A/B A/B e B/C no checkpoint fixo e depois D/E em cenário com picos. A/B da cauda exige timeline por frame, não apenas agregados.

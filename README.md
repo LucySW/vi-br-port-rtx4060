@@ -27,4 +27,4 @@ A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. Acompanh
 
 ## Bancada consolidada
 
-[Bancada, build, caches e matriz vigente](BANCADA.md) · [Triagem técnica de 29/11 à tarde](TRIAGEM-2026-11-29-TARDE.md). O repositório é a fonte de verdade dos scripts e patches; entradas locais, builds e evidências de gameplay permanecem fora dele.
+[Roadmap operacional vigente](ROADMAP.md) · [Auditoria aprofundada](AUDITORIA-APROFUNDADA-2026-11-29.md) · [Bancada, build, caches e matriz](BANCADA.md) · [Triagem técnica de 29/11 à tarde](TRIAGEM-2026-11-29-TARDE.md). O repositório é a fonte de verdade dos scripts e patches; entradas locais, builds e evidências de gameplay permanecem fora dele.

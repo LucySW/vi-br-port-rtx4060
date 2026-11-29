@@ -1,6 +1,6 @@
 # Estado do VI-BR-PORT para RTX 4060
 
-Este é o ponto de entrada para o estado atual, a ordem de trabalho e os critérios de decisão. Última revisão em 29/11/2026.
+Este é o ponto de entrada para o estado atual e as evidências. Última revisão em 29/11/2026. A ordem vigente de execução está no [ROADMAP.md](ROADMAP.md), que substitui as prioridades anteriores: comparação controlada de bases, reprodução de cena e integridade da medição antes da promoção de alterações. Manter a referência enquanto nenhuma alternativa for superior em evidência local. GTAC é um sinal externo não verificado, não uma dependência.
 
 ## Requisito e controle
 
@@ -44,3 +44,8 @@ A inteligência externa abastece essa fila com revisões específicas. Quando um
 A referência continua ffbc3bf2 e a release candidata de aliases foi compilada em ambiente isolado (d4fbcbc2). O inventário, a identidade das árvores e a matriz estão em [BANCADA.md](BANCADA.md). O ponto de partida é a paridade com as duas flags desligadas; não ativar SAME sozinho com uma thread. A triagem identificou o gravador/reprodutor de gamepad do VIctory-NVIDIA 1082df39 como candidata de alta prioridade para a segunda cena, mas exige adaptação ao Hub::poll local e testes independentes. [Triagem da tarde](TRIAGEM-2026-11-29-TARDE.md). LocalLights segue frente independente de desempenho sustentado; não integrar até qualificar imagem e carga.
 
 **Resultado de paridade:** rejeitado. Controle ffbc3bf2 15,36 FPS, candidata d4fbcbc2 OFF 17,52 FPS; a iluminação na porta e no corrimão variou, a moldura não qualificou e ambas tiveram picos. Nenhum ganho atribuído ao patch; não ligar flags antes de repetir o controle sob iluminação estável. [Dados e conclusão](FASE-2026-11-29.md).
+
+
+## Auditoria aprofundada posterior
+
+Consulte [AUDITORIA-APROFUNDADA-2026-11-29.md](AUDITORIA-APROFUNDADA-2026-11-29.md) para o recálculo de 83 janelas, riscos de descritores, limites da auditoria e ordem revisada. A prioridade passa por qualificar a cena e medir omissões por motivo antes de promover candidatos. A paridade continua rejeitada; não iniciar matriz com flags ativas sem controle equivalente.
