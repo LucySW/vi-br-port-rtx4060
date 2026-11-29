@@ -21,6 +21,6 @@ Consulte [VALIDACAO.md](VALIDACAO.md) para os resultados e as condições dos te
 
 ## Desenvolvimento e resultados
 
-A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. Em duas repetições com o mesmo checkpoint, o avanço mediu 16,69 e 15,98 FPS. A prioridade atual é identificar esperas evitáveis no preenchimento de buffers. A auditoria acompanha mudanças em forks e o monitor mantém o cursor local entre coletas.
+A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. O último A/B comparável ficou em 20,81 FPS na rota de referência e 20,91 FPS na variante de seleção de páginas do relay. A variante ficou experimental após piorar o p95 no avanço. A próxima etapa é medir onde se concentram os 6–7 ms de mesclagem dos dados devolvidos pela GPU nesse trecho. [Relatório de otimização](OTIMIZACAO-2026-11-28.md)
 
-[Percurso e limites](PERCURSO.md) · [Critérios de decisão](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)
+[Percurso piloto](PERCURSO.md) · [Plano vigente e critérios de decisão](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)

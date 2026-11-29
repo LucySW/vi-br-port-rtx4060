@@ -23,4 +23,4 @@ A ordem prevista era A–B–B–A. A primeira tentativa de B2 perdeu o foco e f
 
 A diferença agregada foi de −0,04 FPS, +0,09 ms no p95 e +0,05 ms no p99. As duas rodadas por configuração deram resultados próximos nessa tomada. Ainda faltam um percurso longo com streaming, cenas no barco e subaquáticas e verificação de 30 FPS sustentados.
 
-A validação posterior com a mesma build inclui giro e avanço na varanda. [Resultados por trecho](PERCURSO.md)
+A validação posterior com a mesma build inclui giro e avanço na varanda. O relatório de otimização traz os A/B de LocalLights e da seleção de páginas do relay, a restauração do replay e o teste sintético de cópias D3D12. [Percurso piloto](PERCURSO.md) · [Resultados posteriores](OTIMIZACAO-2026-11-28.md)

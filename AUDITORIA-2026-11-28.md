@@ -1,5 +1,15 @@
 # Auditoria técnica de 28 de novembro de 2026
 
+## Revisões examinadas na coleta das 23h28
+
+A coleta confirmou 23 fontes e registrou 11 mudanças de referências. A análise seletiva acrescentou três possíveis ensaios. [Plano vigente e evidência local](OTIMIZACAO-2026-11-28.md)
+
+| Revisão | Aplicabilidade local | Próxima prova |
+|---|---|---|
+| [VIctory-NVIDIA `1794979`](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/179497950d374b1c10608ac815faf91908b3316b) | Limita a tabela de constantes ao trecho após as instruções quando as leituras permitem. Os dois shaders de folhagem examinados já usam tabelas de 68 e 79 dwords. | Procurar tabela grande em um passe caro e validar todos os acessos antes de comparar tempo, imagem e memória. |
+| [ScarlettPort `968e169`](https://github.com/ZigZagBoi1/ScarlettPort/commit/968e169bea091a9cbab3ceec0d65ed3419fdb358) | Introduz tradução de certos mesh shaders acima de 32 KiB em função da assinatura do pixel shader. Os dois pares locais ficam abaixo do limiar. | Cruzar o mecanismo com recusas de PSO ou falhas de geometria em outras cenas. |
+| [VIctoryUnified 5.0 `954b7f7`](https://github.com/Keel62155/VIctoryUnified/commit/954b7f73e0e9d262a40f65caa3268cdc3a605f6a) | Traz redução opcional de mips e ajuste de descritores. A árvore local já ajusta os limites de mip e SRVs de array via `VICTORY_HELD_VIEW_FIT`. | Medir residência e fidelidade numa rota urbana antes de avaliar um perfil de textura mais leve. |
+
 ## Janela da comparação
 
 O levantamento por Git das 17h23 de São Paulo consultou as 22 fontes do catálogo anterior. Houve 86 mudanças de referências desde a coleta das 13h40. O corte para “desde a nossa publicação” é distinto, 16h49min04s, hora do commit público `180c8b1`. Comparando os primeiros pais das branches padrão entre as duas coletas e a data de committer, há seis commits do cool_fox e dois do vilocity depois desse corte. Um push pode publicar um commit antigo. Tags, branches e PRs entram em contagens separadas. Flamingo foi descoberto e acrescentado ao catálogo nesta revisão.
