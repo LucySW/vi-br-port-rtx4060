@@ -22,9 +22,15 @@
     {"repo":"ZigZagBoi1/ScarlettPort","tier":2,"focus":"Mistura e texturas com mips sob demanda"},
     {"repo":"uiliannn/VItoriaBr","tier":2,"focus":"Limites de memória e lançador 1080p"},
     {"repo":"Dathinel/victory-4gb","tier":2,"focus":"Residência de texturas no bake em NVIDIA e diagnóstico de pele"},
-    {"repo":"realblastex/flamingo","tier":2,"focus":"Medições da missão do barco e gargalos em NVIDIA"}
+    {"repo":"realblastex/flamingo","tier":2,"focus":"Medições da missão do barco e gargalos em NVIDIA"},
+    {"repo":"zortos293/XSEmu","tier":2,"focus":"Censo CGBJ, wave64, pressão de PSOs e rollback de runners","pulls":[36,88]},
+    {"repo":"R0Y00/Xbox2Windows","tier":2,"focus":"Fixtures de readback e controle negativo em arquiteturas diferentes"},
+    {"repo":"californiaAlmonds/OpenScarlett","tier":2,"focus":"Testes sintéticos D3D12 e matriz por adaptador"},
+    {"repo":"Freminet/ScarlettX","tier":2,"focus":"Implementação independente descoberta no PortWatch"},
+    {"repo":"omonkeyz/xbox-emulator","tier":2,"focus":"Comparação de comportamento fora da família VIctory"},
+    {"repo":"jadeowaowa/scarlett-layer","tier":2,"focus":"Prospecção de camada de compatibilidade citada no PortWatch"}
   ],
-  "issueFeeds":["DoubleGhosty/cool_fox","edsuuu/VI-BR-PORT","fxceless/victory-fork","trustno1-coder/VIctory-NVIDIA","TaynanGT/Vice-Tay","LooperSalty/AnyXboxX","voidopcode/vilocity"],
+  "issueFeeds":["DoubleGhosty/cool_fox","edsuuu/VI-BR-PORT","fxceless/victory-fork","trustno1-coder/VIctory-NVIDIA","TaynanGT/Vice-Tay","LooperSalty/AnyXboxX","voidopcode/vilocity","zortos293/XSEmu","xcl-dev/xcl"],
   "discovery": [
     {"name":"CGBJ e NotNozy","url":"https://portwatch.online/","reason":"Acompanhar anúncios públicos verificáveis. Builds privadas sem Git acessível."},
     {"name":"Belobug","url":"https://github.com/Belobug/VIctory-Belobug-AMD","reason":"Repositório inacessível na última verificação. Conferir publicação pública do autor."},

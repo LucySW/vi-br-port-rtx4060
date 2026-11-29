@@ -1,5 +1,7 @@
 # Plano de desenvolvimento na RTX 4060
 
+A [página de estado](STATUS.md) concentra as prioridades atuais. A fila abaixo registra o plano anterior e a evidência que motivou cada item.
+
 ## Objetivo e decisão
 
 A meta é manter 30 quadros **renderizados** por segundo em exploração, com saída 1920×1080, 8 GB de VRAM e 32 GB de RAM. O orçamento nominal é 33,33 ms. Priorizar tempo de quadro, estabilidade e controles. Aceitar uma correção visual barata em paralelo quando ela resolve um defeito reproduzível e preserva o trabalho visível. Aumentar definição interna depois de medir a margem por cenário.

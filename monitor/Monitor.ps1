@@ -239,6 +239,15 @@ try {
     }
     Save-Json $latestPath $summary
     $null = & (Join-Path $PSScriptRoot 'Cruzar-Pendencias.ps1') -DataDir $DataDir
+    if ($PSVersionTable.PSVersion -ge [version] '7.5') {
+        try {
+            $queue = & (Join-Path $PSScriptRoot 'Fila-Triagem.ps1') -DataDir $DataDir |
+                ConvertFrom-Json -AsHashtable -DateKind String
+            Save-Json (Join-Path $DataDir 'fila-triagem.json') $queue
+        } catch {
+            Write-Warning "Não foi possível atualizar a fila de triagem. $($_.Exception.Message)"
+        }
+    }
     $summary | ConvertTo-Json -Depth 8
     if (@($results | Where-Object status -eq 'ok').Count -eq 0) { exit 2 }
 } finally {

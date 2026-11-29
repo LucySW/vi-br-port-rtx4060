@@ -1,0 +1,186 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 2292281..665d110 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10035,6 +10035,8 @@ struct Presenter {
+ 
+ impl Presenter {
+     fn record_present(&mut self, status: windows::core::HRESULT, frame: u64) {
++        #[cfg(feature = "diagnostics")]
++        crate::timeline::host_presented(frame, status.0);
+         if status.is_ok()
+             && let Some(csv) = &mut self.present_csv
+             && let Err(error) = csv.record(std::time::Instant::now(), frame, crate::draw::drawn())
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index bc8fd46..3ecab23 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -1033,7 +1033,7 @@ extern "system" fn present(
+         behind::present(this, textures, Shown { frame, resource });
+         called.end();
+         #[cfg(feature = "diagnostics")]
+-        frame_ends();
++        frame_ends(frame);
+         return S_OK;
+     }
+     #[cfg(windows)]
+@@ -1064,7 +1064,7 @@ extern "system" fn present(
+         behind::present(this, texture.map(|(_, copy, state)| (copy, state, None)).into_iter().collect(), Shown { frame, resource });
+         called.end();
+         #[cfg(feature = "diagnostics")]
+-        frame_ends();
++        frame_ends(frame);
+         return S_OK;
+     }
+     // Each plane that has a host texture, in the state the lists leave it
+@@ -1095,14 +1095,14 @@ extern "system" fn present(
+     let _ = (planes, plane_parameters);
+     called.end();
+     #[cfg(all(windows, feature = "diagnostics"))]
+-    frame_ends();
++    frame_ends(frame);
+     S_OK
+ }
+ 
+ /// Diagnostics: the title's present is over.
+ #[cfg(all(windows, feature = "diagnostics"))]
+-fn frame_ends() {
+-    crate::timeline::presented();
++fn frame_ends(frame: u64) {
++    crate::timeline::presented(frame);
+     crate::faultbook::frame();
+     crate::ab::presented(|switch, was, will| {
+         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+diff --git a/crates/victory-gpu/src/timeline.rs b/crates/victory-gpu/src/timeline.rs
+index 3bdbcf7..e81cf08 100644
+--- a/crates/victory-gpu/src/timeline.rs
++++ b/crates/victory-gpu/src/timeline.rs
+@@ -32,7 +32,7 @@ pub use hooks::import;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use record::{Span, span};
+ #[cfg(all(windows, feature = "diagnostics"))]
+-pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
++pub(crate) use record::{called, card_wait, host_presented, on, polled, presented, sent, ticks, title_thread, told};
+ 
+ /// A span of ours: from where it is made until it is dropped.
+ #[cfg(not(all(windows, feature = "diagnostics")))]
+diff --git a/crates/victory-gpu/src/timeline/record.rs b/crates/victory-gpu/src/timeline/record.rs
+index fb3b517..f6d3638 100644
+--- a/crates/victory-gpu/src/timeline/record.rs
++++ b/crates/victory-gpu/src/timeline/record.rs
+@@ -23,8 +23,10 @@ pub(super) enum Kind {
+     /// Lists went to the card: `a` the value signalled behind them, `b` the
+     /// place of their timestamps plus one.
+     Sent,
+-    /// A present came back: a frame ends.
++    /// A title PresentX came back: a frame ends. `a` is the title frame ID.
+     Frame,
++    /// DXGI Present returned. `a` is the title frame ID, `b` the HRESULT bits.
++    HostPresent,
+     /// The title is told something: `b` is stored at `a` (a fence, or what
+     /// a list writes when it has run).
+     Told,
+@@ -501,7 +503,7 @@ struct Stage {
+ }
+ 
+ /// The title's present came back.
+-pub(crate) fn presented() {
++pub(crate) fn presented(title_frame: u64) {
+     let Some(asked) = asked() else {
+         return;
+     };
+@@ -536,10 +538,10 @@ pub(crate) fn presented() {
+         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+             tracing::warn!("the timeline is without samples of the title's threads");
+         }
+-        frame();
++        frame(title_frame);
+         return;
+     }
+-    frame();
++    frame(title_frame);
+     stage.frames += 1;
+     if stage.frames < asked.frames {
+         return;
+@@ -572,9 +574,17 @@ pub(crate) fn presented() {
+ }
+ 
+ /// A frame ends now.
+-pub(super) fn frame() {
++pub(super) fn frame(title_frame: u64) {
+     let t = ticks();
+-    put(Kind::Frame, "present", (t, t), 0, 0, 0);
++    put(Kind::Frame, "present", (t, t), title_frame, 0, 0);
++}
++
++/// A host present can run on another thread after the corresponding PresentX.
++pub(crate) fn host_presented(title_frame: u64, status: i32) {
++    if on() {
++        let t = ticks();
++        put(Kind::HostPresent, "DXGI Present returned", (t, t), title_frame, u64::from(status as u32), 0);
++    }
+ }
+ 
+ /// Makes the buffers (kept for good: a thread may be about to write).
+diff --git a/crates/victory-gpu/src/timeline/report.rs b/crates/victory-gpu/src/timeline/report.rs
+index d07a5e8..502f542 100644
+--- a/crates/victory-gpu/src/timeline/report.rs
++++ b/crates/victory-gpu/src/timeline/report.rs
+@@ -295,7 +295,7 @@ impl Trace {
+                     trace.spans.entry(e.thread).or_default().push(i);
+                 }
+                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
+-                Kind::Told | Kind::Poll | Kind::Sample => {}
++                Kind::HostPresent | Kind::Told | Kind::Poll | Kind::Sample => {}
+             }
+         }
+         for waits in trace.waits.values_mut() {
+@@ -717,7 +717,16 @@ pub(super) fn chrome(
+                     stack.join(" ")
+                 )?;
+             }
+-            Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
++            Kind::Frame => write!(
++                out,
++                ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\",\"args\":{{\"title_frame\":{}}}}}",
++                e.a
++            )?,
++            Kind::HostPresent => write!(
++                out,
++                ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"DXGI Present returned\",\"args\":{{\"title_frame\":{},\"hresult\":{}}}}}",
++                e.a, e.b
++            )?,
+             Kind::Wait => {
+                 let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
+                 write!(
+@@ -894,7 +903,7 @@ mod tests {
+         let gate = Arc::new((Mutex::new(false), Condvar::new()));
+         let lock = Arc::new(Mutex::new(()));
+         record::begin();
+-        record::frame();
++        record::frame(1);
+         let first = super::super::record::ticks();
+         let worker = {
+             let (gate, lock) = (gate.clone(), lock.clone());
+@@ -954,4 +963,21 @@ mod tests {
+         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
+         assert!(text.contains("frames in"));
+     }
++
++    #[test]
++    fn trace_joins_title_and_host_presents_by_frame_id() {
++        let trace = Trace::new(
++            vec![
++                event(Kind::Frame, "present", 1, (1_000, 1_000), 42, 0),
++                event(Kind::HostPresent, "DXGI Present returned", 2, (1_200, 1_200), 42, 0x087a0001),
++            ],
++            &[],
++        );
++        assert_eq!(trace.frames.len(), 1);
++        let mut output = Vec::new();
++        chrome(&trace, &mut Names::new(), &[], &Threads::now(), &mut output).unwrap();
++        let json = String::from_utf8(output).unwrap();
++        assert!(json.contains("\"name\":\"a frame ends\",\"args\":{\"title_frame\":42}"));
++        assert!(json.contains("\"name\":\"DXGI Present returned\",\"args\":{\"title_frame\":42,\"hresult\":142213121}"));
++    }
+ }

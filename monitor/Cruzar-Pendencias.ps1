@@ -30,7 +30,7 @@ $steps = @{
     descartado='Candidato descartado com evidência. Acompanhar mudanças futuras.'
 }
 $lines = [Collections.Generic.List[string]]::new()
-$lines.Add('# O que vale fazer agora')
+$lines.Add('# Fila de inteligência externa')
 $lines.Add('')
 if ($last) {
     $ok = @($last.repositories | Where-Object { $_.status -eq 'ok' }).Count

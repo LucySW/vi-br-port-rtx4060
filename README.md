@@ -21,6 +21,6 @@ Consulte [VALIDACAO.md](VALIDACAO.md) para os resultados e as condições dos te
 
 ## Desenvolvimento e resultados
 
-A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. O último A/B comparável ficou em 20,81 FPS na rota de referência e 20,91 FPS na variante de seleção de páginas do relay. A variante ficou experimental após piorar o p95 no avanço. A próxima etapa é medir onde se concentram os 6–7 ms de mesclagem dos dados devolvidos pela GPU nesse trecho. [Relatório de otimização](OTIMIZACAO-2026-11-28.md)
+A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. Acompanhe a evidência por cena, as versões de referência e as decisões abertas no [estado atual do projeto](STATUS.md).
 
-[Percurso piloto](PERCURSO.md) · [Plano vigente e critérios de decisão](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)
+[Percurso piloto](PERCURSO.md) · [Método e decisões anteriores](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)
