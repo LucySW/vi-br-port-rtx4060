@@ -17,6 +17,21 @@ $issues = [Collections.Generic.List[string]]::new()
 if ($window.seconds -ne 60 -or $end.exitCode -ne 0) { $issues.Add('janela ou encerramento inválido') }
 if ($result.foregroundMisses -gt 0 -or $result.focusSamples -lt 100) { $issues.Add('foco insuficiente') }
 if ($run.binaryHash -ne $result.binaryHash) { $issues.Add('build divergente') }
+if ($run.experimento -eq 'LOCALLIGHTS') {
+    $settings = Read-Record 'configuracao-efetiva.json'
+    $expectedWave = if ($run.rodada.StartsWith('B')) { '5dc3b25986622949,6f225b641c5b0708' } else { '5dc3b25986622949' }
+    if ($settings.wave -ne $expectedWave -or $settings.wave -ne $run.wavePairedFor -or
+        $settings.cache -ne $run.cache -or $settings.launcherHash -ne $run.launcherHash -or
+        $settings.barMB -ne $run.barMB -or $settings.workers -ne $run.workers -or
+        $settings.thin -ne $run.thin -or $settings.wideWake -ne $run.wideWake -or
+        $settings.upscaler -ne '6' -or
+        $settings.profile -ne 'series-s' -or $settings.output -ne '1920x1080') {
+        $issues.Add('configuração efetiva divergente')
+    }
+    foreach ($image in 'varanda-antes.png','varanda-depois.png') {
+        if (!(Test-Path -LiteralPath (Join-Path $Tentativa $image) -PathType Leaf)) { $issues.Add("captura ausente $image") }
+    }
+}
 $expected = @(20..39 | Where-Object { $_ % 2 -eq 0 }) + @(40..59)
 if ($pulses.Count -ne $expected.Count) { $issues.Add('quantidade de entradas divergente') }
 else {
@@ -68,6 +83,7 @@ $segments = @(foreach ($offset in 0,20,40) {
     $samples = @($hostLines | Where-Object { $_.epoch -ge $from+5000 -and $_.epoch -lt $until })
     if ($samples.Count -lt 2) { $issues.Add("telemetria insuficiente no segundo $offset") }
     $compiling = @($samples | Where-Object compiling -gt 0).Count
+    if ($run.experimento -eq 'LOCALLIGHTS' -and $compiling) { $issues.Add("PSO em compilação no segundo $offset") }
     $over100 = @($intervals | Where-Object { $_ -gt 100 }).Count
     [ordered]@{
         offset=$offset; frames=$n; seconds=$ms/1000; fps=1000*$n/$ms; meanMs=$ms/$n

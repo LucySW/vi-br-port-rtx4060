@@ -24,3 +24,7 @@ Consulte [VALIDACAO.md](VALIDACAO.md) para os resultados e as condições dos te
 A meta é 30 FPS renderizados durante exploração na RTX 4060 de 8 GB. Acompanhe a evidência por cena, as versões de referência e as decisões abertas no [estado atual do projeto](STATUS.md).
 
 [Percurso piloto](PERCURSO.md) · [Método e decisões anteriores](METODO.md) · [Auditoria de código e medições externas](AUDITORIA-2026-11-28.md) · [Coletor incremental](monitor/README.md)
+
+## Bancada consolidada
+
+[Bancada, build, caches e matriz vigente](BANCADA.md) · [Triagem técnica de 29/11 à tarde](TRIAGEM-2026-11-29-TARDE.md). O repositório é a fonte de verdade dos scripts e patches; entradas locais, builds e evidências de gameplay permanecem fora dele.

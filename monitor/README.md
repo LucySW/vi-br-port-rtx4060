@@ -26,3 +26,7 @@ Use `--scene-verified` após conferir posição, câmera e marcos pelas capturas
 `Fila-Triagem.ps1` usa PowerShell 7.5 e lista referências por ID e versões de issues e PRs por URL e horário. A lista é informativa e preserva o cursor. Após cada coleta bem-sucedida em PowerShell 7.5, o monitor publica a lista resumida em `dados/fila-triagem.json`. Use a fila nas pausas dos testes e antes de intervenções de maior custo.
 
 Para comparar a configuração de mapeamento, use `--vary-map-threads` em tentativas que registrem valores explícitos diferentes de `MapThreads`. As outras identidades continuam exigidas. Para perfilar a cauda, [compile a build diagnóstica com a sonda de IDs](../experimentos/README.md).
+
+## Controladores canônicos de benchmark
+
+`Testar-Thin.ps1`, `Testar-Varanda.ps1` e `Validar-Candidata.ps1` foram trazidos para o repositório. Informe as entradas e `BancadaRoot` explicitamente; a bancada histórica continua intacta. Instale `play-benchmark.ps1` como `launcher/scripts/play.ps1` numa cópia isolada, com hashes em `config.json`. O manifesto schema 2 registra as opções efetivas. `Comparar-Matriz.py` exige diferenças explícitas e únicas (`aa`, `parity`, `runs`, `same`, `threads`, `wave`); `marcos-key-lento.py` compara os marcos das quatro capturas. Não use `--scene-verified` sem conferir a cena. Consulte [BANCADA.md](../BANCADA.md) para ordem, pré-condições e matriz. `Priorizar-Triagem.py` ranqueia a coleta local sem alterar o cursor; o ranqueamento não substitui inspeção de diffs.
