@@ -1,0 +1,381 @@
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -7,6 +7,8 @@
+ // Title code calls these through the objects, passing pointers the real API
+ // would trust.
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
++
++mod padtape;
+ 
+ use std::collections::VecDeque;
+ use std::ffi::c_void;
+@@ -361,6 +363,7 @@
+     source: Mutex<Box<dyn Source>>,
+     /// The title sees one pad ([`one_pad`]).
+     one_pad: bool,
++    tape: Mutex<Option<padtape::Session>>,
+     state: Mutex<State>,
+     /// A device callback returned.
+     returned: Condvar,
+@@ -393,6 +396,7 @@
+             devices: std::array::from_fn(Device::new),
+             source: Mutex::new(source),
+             one_pad,
++            tape: Mutex::new(None),
+             state: Mutex::new(State {
+                 slots: Default::default(),
+                 callbacks: Vec::new(),
+@@ -414,6 +418,7 @@
+     /// A hub over the host's input, polled from now on.
+     fn start(source: Box<dyn Source>) -> &'static Hub {
+         let hub = Hub::new(source, one_pad());
++        *lock(&hub.tape) = padtape::Session::from_env(hub.one_pad);
+         hub.poll();
+         std::thread::spawn(move || {
+             loop {
+@@ -430,11 +435,14 @@
+ 
+     /// Reads the host once; device callbacks run on the calling thread.
+     fn poll(&self) {
+-        let (pads, keys) = {
++        let (mut pads, mut keys) = {
+             let mut source = lock(&self.source);
+             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+             (pads, source.keys())
+         };
++        if let Some(tape) = lock(&self.tape).as_mut() {
++            tape.apply(&mut pads, &mut keys);
++        }
+         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+         self.deliver(events);
+     }
+diff --git a/crates/victory-hle/src/modules/gameinput/padtape.rs b/crates/victory-hle/src/modules/gameinput/padtape.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/victory-hle/src/modules/gameinput/padtape.rs
+@@ -0,0 +1,324 @@
++//! Opt-in benchmark input tape, inspired by VIctory-NVIDIA 1082df39.
++//! The tape contains only the merged virtual gamepad, never raw keyboard keys.
++use super::{PadState, KeyState, PADS, fallback, merged};
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Write, BufWriter};
++use std::path::{Path, PathBuf};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++const HEADER: &str = "VIC-PADTAPE 1";
++const LIMIT_MS: u64 = 180_000;
++const MAX_BYTES: u64 = 16 * 1024 * 1024;
++const MAX_EVENTS: usize = 50_000;
++type Pads = [Option<PadState>; PADS];
++
++#[derive(Debug)]
++struct Tape {
++    events: Vec<(u64, PadState)>,
++    end: u64,
++}
++fn invalid(reason: impl Into<String>) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, reason.into())
++}
++fn pad_fields(p: PadState) -> [u32; 7] {
++    [p.buttons, p.left_trigger.to_bits(), p.right_trigger.to_bits(),
++     p.left_x.to_bits(), p.left_y.to_bits(), p.right_x.to_bits(), p.right_y.to_bits()]
++}
++fn write_event(w: &mut impl Write, ms: u64, p: PadState) -> io::Result<()> {
++    let [b, lt, rt, lx, ly, rx, ry] = pad_fields(p);
++    writeln!(w, "{ms} {b:08x} {lt:08x} {rt:08x} {lx:08x} {ly:08x} {rx:08x} {ry:08x}")
++}
++fn parse(text: &str) -> io::Result<Tape> {
++    let mut lines = text.lines();
++    if lines.next() != Some(HEADER) { return Err(invalid("bad tape header")); }
++    let mut events = Vec::new();
++    let mut end = None;
++    for line in lines {
++        if end.is_some() { return Err(invalid("data after end")); }
++        let words: Vec<_> = line.split_whitespace().collect();
++        if words.len() == 2 && words[0] == "end" {
++            let t = words[1].parse::<u64>().map_err(|_| invalid("bad end time"))?;
++            if t == 0 || t > LIMIT_MS || events.last().is_none_or(|(at, _)| t <= *at) {
++                return Err(invalid("end must follow last event"));
++            }
++            end = Some(t);
++            continue;
++        }
++        if words.len() != 8 || events.len() >= MAX_EVENTS { return Err(invalid("bad event or event limit")); }
++        let t = words[0].parse::<u64>().map_err(|_| invalid("bad event time"))?;
++        if t >= LIMIT_MS || (events.is_empty() && t != 0)
++            || events.last().is_some_and(|(at, _)| t <= *at) {
++            return Err(invalid("unordered event time"));
++        }
++        let mut bits = [0u32; 7];
++        for (i, word) in words[1..].iter().enumerate() {
++            if word.len() != 8 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
++                return Err(invalid("bad state field"));
++            }
++            bits[i] = u32::from_str_radix(word, 16).map_err(|_| invalid("bad hex field"))?;
++        }
++        let [b, lt, rt, lx, ly, rx, ry] = bits;
++        let [lt, rt, lx, ly, rx, ry] = [lt, rt, lx, ly, rx, ry].map(f32::from_bits);
++        if b & !0x3fff != 0 || ![lt, rt].iter().all(|x| (0.0..=1.0).contains(x))
++            || ![lx, ly, rx, ry].iter().all(|x| (-1.0..=1.0).contains(x)) {
++            return Err(invalid("out-of-range gamepad state"));
++        }
++        events.push((t, PadState { buttons:b, left_trigger:lt, right_trigger:rt,
++            left_x:lx, left_y:ly, right_x:rx, right_y:ry }));
++    }
++    Ok(Tape { events, end: end.ok_or_else(|| invalid("missing end"))? })
++}
++
++struct Replay {
++    tape: Tape,
++    at: usize,
++    pad: PadState,
++    max_late: u64,
++    collapsed: usize,
++}
++impl Replay {
++    fn new(tape: Tape) -> Self {
++        Self { tape, at:0, pad:PadState::default(), max_late:0, collapsed:0 }
++    }
++    fn step(&mut self, ms: u64) -> (PadState, bool) {
++        let before = self.at;
++        while let Some(&(at, pad)) = self.tape.events.get(self.at) {
++            if at > ms { break; }
++            self.max_late = self.max_late.max(ms-at);
++            self.pad = pad;
++            self.at += 1;
++        }
++        self.collapsed += self.at.saturating_sub(before).saturating_sub(1);
++        if ms >= self.tape.end { (PadState::default(), true) } else { (self.pad, false) }
++    }
++}
++struct Record {
++    writer: BufWriter<File>,
++    last: Option<(u64, PadState)>,
++    count: usize,
++}
++impl Record {
++    fn sample(&mut self, ms: u64, p: PadState) -> io::Result<()> {
++        if self.last.is_some_and(|(_, old)| old == p) { return Ok(()); }
++        if self.count >= MAX_EVENTS || ms >= LIMIT_MS
++            || self.last.is_some_and(|(at, _)| ms <= at) {
++            return Err(invalid("recording event limit/order"));
++        }
++        write_event(&mut self.writer, ms, p)?;
++        self.writer.flush()?;
++        self.last = Some((ms, p));
++        self.count += 1;
++        Ok(())
++    }
++    fn finish(&mut self, ms: u64) -> io::Result<u64> {
++        if self.last.is_none() { return Err(invalid("recording has no samples")); }
++        let end = ms.max(self.last.map_or(1, |(at,_)| at + 1)).max(1);
++        if end > LIMIT_MS { return Err(invalid("recording duration exceeded")); }
++        writeln!(self.writer, "end {end}")?;
++        self.writer.flush()?;
++        self.writer.get_ref().sync_all()?;
++        Ok(end)
++    }
++}
++enum Mode { Record(Record), Replay(Replay), Done, Failed }
++pub(super) struct Session {
++    mode: Mode,
++    control: PathBuf,
++    start: Option<Instant>,
++}
++fn marker(dir: &Path, name: &str, text: &str) -> io::Result<()> {
++    let tmp = dir.join(format!("{name}.tmp"));
++    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
++    f.write_all(text.as_bytes())?;
++    f.flush()?;
++    drop(f);
++    // No replacement: every attempt uses a new directory.
++    fs::rename(tmp, dir.join(name))
++}
++fn epoch_ms() -> u128 {
++    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
++}
++fn neutral(pads: &mut Pads, keys: &mut Vec<KeyState>, p: PadState) {
++    *pads = [None; PADS];
++    pads[0] = Some(p);
++    keys.clear();
++}
++impl Session {
++    pub(super) fn from_env(one_pad: bool) -> Option<Self> {
++        let record = std::env::var_os("VICTORY_INPUT_RECORD").filter(|s| !s.is_empty());
++        let replay = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|s| !s.is_empty());
++        if record.is_none() && replay.is_none() { return None; }
++        let control = std::env::var_os("VICTORY_INPUT_CONTROL").map(PathBuf::from).unwrap_or_default();
++        let result = (|| -> io::Result<Mode> {
++            if !one_pad || record.is_some() == replay.is_some() || !control.is_dir() {
++                return Err(invalid("one-pad mode, one tape mode and a control directory required"));
++            }
++            for name in ["ready","go","stop","active","done","error","ready.tmp","active.tmp","done.tmp","error.tmp"] {
++                if control.join(name).exists() { return Err(invalid(format!("stale marker {name}"))); }
++            }
++            if let Some(path) = record {
++                let file = OpenOptions::new().write(true).create_new(true).open(path)?;
++                let mut writer = BufWriter::new(file);
++                writeln!(writer, "{HEADER}")?;
++                writer.flush()?;
++                Ok(Mode::Record(Record { writer, last:None, count:0 }))
++            } else {
++                let path = replay.unwrap();
++                if fs::metadata(&path)?.len() > MAX_BYTES { return Err(invalid("tape too large")); }
++                let tape = parse(&fs::read_to_string(path)?)?;
++                Ok(Mode::Replay(Replay::new(tape)))
++            }
++        })();
++        match result.and_then(|m| { marker(&control, "ready", "VIC-PADTAPE 1\n")?; Ok(m) }) {
++            Ok(mode) => Some(Self { mode, control, start:None }),
++            Err(e) => {
++                tracing::error!(%e, "input tape refused");
++                if control.is_dir() { let _ = marker(&control, "error", &e.to_string()); }
++                Some(Self { mode:Mode::Failed, control, start:None })
++            }
++        }
++    }
++
++    pub(super) fn apply(&mut self, pads: &mut Pads, keys: &mut Vec<KeyState>) {
++        if matches!(self.mode, Mode::Done | Mode::Failed) {
++            neutral(pads, keys, PadState::default());
++            return;
++        }
++        if self.start.is_none() {
++            if !self.control.join("go").is_file() { return; } // menu input remains live
++            self.start = Some(Instant::now());
++            let active = format!("epoch_ms={}\n", epoch_ms());
++            if let Err(e) = marker(&self.control, "active", &active) {
++                self.fail(e); neutral(pads, keys, PadState::default()); return;
++            }
++        }
++        let ms = self.start.unwrap().elapsed().as_millis() as u64;
++        let ms = if matches!(&self.mode, Mode::Record(r) if r.last.is_none())
++            || matches!(&self.mode, Mode::Replay(r) if r.at == 0) { 0 } else { ms };
++        let stop = self.control.join("stop").is_file();
++        let result: io::Result<Option<String>> = match &mut self.mode {
++            Mode::Record(rec) => {
++                let p = pads.iter().flatten().copied().fold(fallback(keys), merged);
++                if stop || ms >= LIMIT_MS {
++                    rec.finish(ms.min(LIMIT_MS)).map(|end| {
++                        neutral(pads, keys, PadState::default());
++                        Some(format!("mode=record\nduration_ms={end}\nevents={}\n",rec.count))
++                    })
++                } else {
++                    rec.sample(ms,p).map(|()| { neutral(pads,keys,p); None })
++                }
++            }
++            Mode::Replay(rep) => {
++                if stop { Err(invalid("replay interrupted")) } else {
++                    let (p, done) = rep.step(ms);
++                    neutral(pads, keys, p);
++                    Ok(done.then(|| format!("mode=replay\nduration_ms={}\nelapsed_ms={ms}\nevents={}\nmax_late_ms={}\ncollapsed={}\n", rep.tape.end, rep.at, rep.max_late, rep.collapsed)))
++                }
++            }
++            _ => unreachable!(),
++        };
++        match result {
++            Ok(Some(summary)) => {
++                match marker(&self.control, "done", &summary) {
++                    Ok(()) => self.mode = Mode::Done,
++                    Err(e) => self.fail(e),
++                }
++            }
++            Ok(None) => {}
++            Err(e) => { self.fail(e); neutral(pads, keys, PadState::default()); }
++        }
++    }
++    fn fail(&mut self, e: io::Error) {
++        tracing::error!(%e, "input tape failed");
++        let _ = marker(&self.control, "error", &e.to_string());
++        self.mode = Mode::Failed;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn example() -> String {
++        let mut v = Vec::new();
++        writeln!(&mut v, "{HEADER}").unwrap();
++        write_event(&mut v,0,PadState::default()).unwrap();
++        write_event(&mut v,100,PadState { buttons:4, left_x:0.5, right_y:-0.75, ..Default::default() }).unwrap();
++        write_event(&mut v,300,PadState::default()).unwrap();
++        writeln!(&mut v,"end 400").unwrap();
++        String::from_utf8(v).unwrap()
++    }
++    #[test] fn roundtrip_bits_and_neutral_end() {
++        let mut r=Replay::new(parse(&example()).unwrap());
++        assert_eq!(r.step(0),(PadState::default(),false));
++        assert_eq!(r.step(99),(PadState::default(),false));
++        let (p,done)=r.step(100);
++        assert!(!done); assert_eq!(p.buttons,4); assert_eq!(p.left_x,0.5); assert_eq!(p.right_y,-0.75);
++        assert_eq!(r.step(300),(PadState::default(),false));
++        assert_eq!(r.step(400),(PadState::default(),true));
++        assert_eq!(r.collapsed,0); assert_eq!(r.max_late,0);
++    }
++    #[test] fn recorder_writes_changes_and_explicit_end() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("test.tape");
++        let mut writer = BufWriter::new(File::create(&path).unwrap());
++        writeln!(writer, "{HEADER}").unwrap();
++        let mut rec = Record { writer, last:None, count:0 };
++        assert!(rec.finish(1).is_err());
++        rec.sample(0,PadState::default()).unwrap();
++        rec.sample(8,PadState::default()).unwrap();
++        let held = PadState { buttons:4, left_y:1.0, ..Default::default() };
++        rec.sample(16,held).unwrap();
++        rec.sample(24,PadState::default()).unwrap();
++        assert_eq!(rec.finish(32).unwrap(),32);
++        assert_eq!(rec.count,3);
++        let t = parse(&fs::read_to_string(path).unwrap()).unwrap();
++        assert_eq!(t.events,vec![(0,PadState::default()),(16,held),(24,PadState::default())]);
++        assert_eq!(t.end,32);
++    }
++    #[test] fn replay_gate_keeps_live_menu_then_excludes_live_input() {
++        let dir = tempfile::tempdir().unwrap();
++        let mut sess = Session {mode:Mode::Replay(Replay::new(parse(&example()).unwrap())),
++            control:dir.path().into(),start:None};
++        let mut pads = [Some(PadState {buttons:8,..Default::default()}); PADS];
++        let mut keys = vec![KeyState{virtual_key:b'W',..Default::default()}];
++        sess.apply(&mut pads,&mut keys);
++        assert_eq!(keys.len(),1);
++        assert_eq!(pads[1].unwrap().buttons,8);
++        marker(dir.path(),"go","").unwrap();
++        sess.apply(&mut pads,&mut keys);
++        assert!(keys.is_empty());
++        assert_eq!(pads[0],Some(PadState::default()));
++        assert!(dir.path().join("active").is_file());
++        sess.start = Some(Instant::now() - std::time::Duration::from_millis(500));
++        sess.apply(&mut pads,&mut keys);
++        assert!(dir.path().join("done").is_file());
++        assert_eq!(pads[0],Some(PadState::default()));
++    }
++    #[test] fn strict_parser_rejects_invalid_tapes() {
++        let s=example();
++        for bad in [s.replace(HEADER,"bad"),s.replace("100 ","0 "),s.replace("end 400","end 300"),
++            s.replace("end 400",""),format!("{s}end 500\n"),s.replace("00000004","00004000"),
++            s.replace("3f000000","7fc00000"),s.replace("3f000000","40000000"),s.replace("3f000000","bad")] {
++            assert!(parse(&bad).is_err(),"{bad}");
++        }
++    }
++    #[test] fn delayed_poll_reports_collapsed_events() {
++        let mut r=Replay::new(parse(&example()).unwrap());
++        r.step(0);
++        assert_eq!(r.step(310),(PadState::default(),false));
++        assert_eq!(r.collapsed,1); assert_eq!(r.max_late,210);
++    }
++    #[test] fn two_independent_replays_match_at_same_times() {
++        let mut a=Replay::new(parse(&example()).unwrap());
++        let mut b=Replay::new(parse(&example()).unwrap());
++        for t in (0..=420).step_by(8) { assert_eq!(a.step(t),b.step(t)); }
++        assert_eq!(a.collapsed,b.collapsed); assert_eq!(a.max_late,b.max_late);
++    }
++    #[test] fn override_clears_live_keys_and_other_pads() {
++        let mut pads=[Some(PadState {buttons:8,..Default::default()}); PADS];
++        let mut keys=vec![KeyState{virtual_key:b'W',..Default::default()}];
++        neutral(&mut pads,&mut keys,PadState::default());
++        assert!(keys.is_empty()); assert_eq!(pads[0],Some(PadState::default()));
++        assert!(pads[1..].iter().all(Option::is_none));
++    }
++}

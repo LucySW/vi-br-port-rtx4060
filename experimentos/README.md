@@ -27,3 +27,7 @@ cargo test -p victory-hle --lib xmem::tests -- --test-threads=1
 ```
 
 `VICTORY_MAP_SAME=1` pode reaproveitar um alias cuja origem continua igual. `VICTORY_MAP_RUNS=1` pode mapear uma faixa de fontes consecutivas como uma vista, preservando a ordem de operações dependentes. Alterar uma página em uma vista agrupada pode reinstalar as demais. Em gameplay, medir as duas flags separadamente com a mesma contagem de threads e trocar o checkpoint ou a rota apenas depois de qualificar novo controle. `Preparar.ps1` continua aplicando somente os patches de referência.
+
+## Fita de entrada para benchmark
+
+[padtape-benchmark.patch](padtape-benchmark.patch) — implementação isolada, inspirada em VIctory-NVIDIA 1082df39, com captura do controle virtual e reprodução exclusiva por relógio monotônico. [Protocolo, testes e resultado A/A](PADTAPE.md). Mecanismo aprovado em duas reproduções reais; equivalência de cena rejeitada. Não usar para comparação de desempenho até qualificar início e trajetória.

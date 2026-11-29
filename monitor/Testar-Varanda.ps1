@@ -21,6 +21,9 @@ param(
     [ValidateSet('0','1')] [string] $MapSame = '0',
     [ValidateSet('0','1')] [string] $MapRuns = '0',
     [switch] $RegistrarStreaming,
+    [ValidateSet('Off','Record','Replay')] [string] $TapeMode = 'Off',
+    [string] $TapePath,
+    [string[]] $TapePulse = @(),
     [ValidatePattern('^(Enter|Esc|Tab|Back|Up|Down|Left|Right|[A-Z0-9])$')] [string[]] $PreparacaoTeclas = @(),
     [ValidateRange(5, 180)] [int] $Segundos = 24
 )
@@ -39,6 +42,23 @@ if ($SondarAos | Where-Object { $_ -ge $AtrasoCena - 2 }) {
 if ($TrajetoCurto -and ($Segundos -ne 60 -or $Aquecer)) {
     throw 'O trajeto usa três trechos de 20 segundos com cache previamente aquecido.'
 }
+if ($TapeMode -ne 'Off') {
+    if ($Experimento -ne 'MAPEAMENTO' -or $Aquecer -or $TrajetoCurto -or $PreparacaoTeclas.Count -or $SondarAos.Count -or !$TapePath -or $Segundos -ge 179) { throw 'Fita requer rodada fixa MAPEAMENTO, duração <179 s, sem outras entradas.' }
+    $TapePath = [IO.Path]::GetFullPath($TapePath)
+    if ($TapeMode -eq 'Replay') {
+        if ($TapePulse.Count) { throw 'Não enviar pulsos durante replay.' }
+        $endLine = Get-Content -LiteralPath $TapePath -Tail 1
+        if ($endLine -notmatch '^end (\d+)$') { throw 'Fita incompleta.' }
+        if ([int]$Matches[1] -lt $Segundos*1000 -or [int]$Matches[1] -gt ($Segundos+2)*1000) { throw 'Duração da fita incompatível.' }
+    } elseif ($Rodadas.Count -ne 1) { throw 'Gravação aceita apenas uma rodada por arquivo.' }
+}
+$pulses = @($TapePulse | ForEach-Object {
+    if ($_ -notmatch '^(\d+):(Enter|Esc|Tab|Back|Up|Down|Left|Right|[A-Z0-9])$') { throw 'Pulso inválido: use segundo:tecla.' }
+    $n=[int]$Matches[1];$k=$Matches[2]
+    if ($TapeMode -ne 'Record' -or $n -lt 2 -or $n -ge $Segundos-2) { throw 'Pulso fora da gravação.' }
+    [pscustomobject]@{at=$n;key=$k}
+} | Sort-Object at)
+for ($i=1;$i -lt $pulses.Count;$i++){if($pulses[$i].at-$pulses[$i-1].at -lt 2){throw 'Pulsos devem distar >=2 s.'}}
 $roundFolder = if ($TrajetoCurto) { 'rodadas-trajeto' } else { 'rodadas' }
 $controller = Join-Path $PSScriptRoot 'Testar-Thin.ps1'
 $slot = if ($SlotManual) { (Resolve-Path -LiteralPath $SlotManual).Path } else {
@@ -161,6 +181,7 @@ foreach ($round in $Rodadas) {
     if (!$Autosave) { $argsList += @('-SlotAdicional',('"{0}"' -f $slot),'-SomenteSlotManual') }
     if ($MapThreads) { $argsList += @('-MapThreads', $MapThreads.ToString()) }
     if ($RegistrarStreaming) { $argsList += '-RegistrarStreaming' }
+    if ($TapeMode -ne 'Off') { $argsList += @('-TapeMode',$TapeMode,'-TapePath',('"{0}"' -f $TapePath)) }
     if ($TrajetoCurto) { $argsList += '-TrajetoCurto' }
     $wrapper = Start-Process -FilePath $shell -ArgumentList $argsList -WorkingDirectory $root -WindowStyle Hidden -PassThru
     $game = $null
@@ -267,6 +288,28 @@ foreach ($round in $Rodadas) {
         Start-Sleep -Milliseconds $waitMs
         $captureWidth = if ($Experimento -in 'AGUA','LOCALLIGHTS') { 1920 } else { 1560 }
         Save-Scene $game (Join-Path $attempt 'varanda-antes.png') $captureWidth
+        $tapeSummary = $null
+        $pulseIndex = 0
+        if ($TapeMode -ne 'Off') {
+            if (!$focusedAtScene -or !(Test-Path -LiteralPath (Join-Path $run.tapeControl 'ready')) -or (Test-Path -LiteralPath (Join-Path $run.tapeControl 'error')) -or (Test-Path -LiteralPath $run.inputFile)) { throw 'Fita não está pronta, foco ausente ou entrada pendente.' }
+            $waitMs = [math]::Max(0,[int](($start-[DateTimeOffset]::UtcNow).TotalMilliseconds))
+            if($waitMs){Start-Sleep -Milliseconds $waitMs}
+            [IO.File]::WriteAllText((Join-Path $run.tapeControl 'go.tmp'),'')
+            [IO.File]::Move((Join-Path $run.tapeControl 'go.tmp'),(Join-Path $run.tapeControl 'go'))
+            $gateLimit = [DateTimeOffset]::UtcNow.AddSeconds(5)
+            while (!(Test-Path -LiteralPath (Join-Path $run.tapeControl 'active'))) {
+                if ($game.HasExited -or [DateTimeOffset]::UtcNow -gt $gateLimit -or (Test-Path -LiteralPath (Join-Path $run.tapeControl 'error'))) { throw 'Fita não iniciou.' }
+                Start-Sleep -Milliseconds 20
+            }
+            $active = Get-Content -LiteralPath (Join-Path $run.tapeControl 'active') -Raw
+            if ($active -notmatch 'epoch_ms=(\d+)') { throw 'Marco da fita inválido.' }
+            $start = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$Matches[1])
+            $windowPath = Join-Path $attempt 'janela.json'
+            $window = Get-Content -LiteralPath $windowPath -Raw | ConvertFrom-Json -AsHashtable
+            $window.start = $start.ToString('o')
+            $window.tapeMode = $TapeMode
+            [IO.File]::WriteAllText($windowPath,($window|ConvertTo-Json -Depth 6)+[char]10)
+        }
         $focusSamples = 0
         $foregroundMisses = 0
         $focusLosses = [Collections.Generic.List[object]]::new()
@@ -287,6 +330,12 @@ foreach ($round in $Rodadas) {
                         sameProcess = $foregroundPid -eq $game.Id
                     })
                 }
+                if ($TapeMode -eq 'Record' -and $pulseIndex -lt $pulses.Count -and ([DateTimeOffset]::UtcNow-$start).TotalSeconds -ge $pulses[$pulseIndex].at) {
+                    if (Test-Path -LiteralPath $run.inputFile) { throw 'Entrada de gravação pendente.' }
+                    [IO.File]::WriteAllText($run.inputFile+'.tmp',$pulses[$pulseIndex].key)
+                    [IO.File]::Move($run.inputFile+'.tmp',$run.inputFile)
+                    $pulseIndex++
+                }
                 if ($TrajetoCurto -and ([DateTimeOffset]::UtcNow - $start).TotalSeconds -ge $nextPulse -and $nextPulse -lt 60) {
                     $key = if ($nextPulse -lt 40) { 'L' } else { 'W' }
                     if (Test-Path -LiteralPath $run.inputFile) { throw 'A entrada anterior ainda está pendente.' }
@@ -298,6 +347,23 @@ foreach ($round in $Rodadas) {
                 }
             }
             Start-Sleep -Milliseconds 500
+        }
+        if ($TapeMode -ne 'Off') {
+            if ($TapeMode -eq 'Record') {
+                if ($pulseIndex -ne $pulses.Count -or (Test-Path -LiteralPath $run.inputFile)) { throw 'Pulsos de gravação incompletos.' }
+                [IO.File]::WriteAllText((Join-Path $run.tapeControl 'stop.tmp'),'')
+                [IO.File]::Move((Join-Path $run.tapeControl 'stop.tmp'),(Join-Path $run.tapeControl 'stop'))
+            }
+            $doneLimit=[DateTimeOffset]::UtcNow.AddSeconds(5)
+            while (!(Test-Path -LiteralPath (Join-Path $run.tapeControl 'done'))) {
+                if($game.HasExited -or [DateTimeOffset]::UtcNow -gt $doneLimit -or (Test-Path -LiteralPath (Join-Path $run.tapeControl 'error'))){throw 'Fita não terminou corretamente.'}
+                Start-Sleep -Milliseconds 20
+            }
+            $tapeSummary = [ordered]@{}
+            Get-Content -LiteralPath (Join-Path $run.tapeControl 'done') | ForEach-Object { $k,$v=$_ -split '=',2; $tapeSummary[$k]=$v }
+            $tapeSummary.sha256=(Get-FileHash -LiteralPath $TapePath).Hash.ToLowerInvariant()
+            if ($TapeMode -eq 'Replay' -and $tapeSummary.sha256 -ne $run.tapeHash) { throw 'Fita mudou durante replay.' }
+            [IO.File]::WriteAllText((Join-Path $attempt 'fita.json'),($tapeSummary|ConvertTo-Json)+[char]10)
         }
         Start-Sleep -Seconds 1
         if ($TrajetoCurto) {

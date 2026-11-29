@@ -69,10 +69,12 @@ if ($settings.VICTORY_BENCHMARK_SETTINGS_JSON) {
         mapThreads = $env:VICTORY_MAP_THREADS
         mapSame = $env:VICTORY_MAP_SAME
         mapRuns = $env:VICTORY_MAP_RUNS
+        tapeMode = if ($settings.VICTORY_INPUT_RECORD) { 'Record' } elseif ($settings.VICTORY_INPUT_REPLAY) { 'Replay' } else { 'Off' }
+        tapeHash = if ($settings.VICTORY_INPUT_REPLAY) { (Get-FileHash -LiteralPath $settings.VICTORY_INPUT_REPLAY).Hash.ToLowerInvariant() } else { $null }
         effectiveOptions = [ordered]@{}
     }
     foreach ($key in ($settings.Keys | Sort-Object)) {
-        if ($key -notin @('VICTORY_BENCHMARK_SETTINGS_JSON','VICTORY_KEYS_FILE','VICTORY_PRESENT_CSV','VICTORY_DSTORAGE_LOG')) {
+        if ($key -notin @('VICTORY_BENCHMARK_SETTINGS_JSON','VICTORY_KEYS_FILE','VICTORY_PRESENT_CSV','VICTORY_DSTORAGE_LOG','VICTORY_INPUT_CONTROL','VICTORY_INPUT_RECORD','VICTORY_INPUT_REPLAY')) {
             $snapshot.effectiveOptions[$key] = [string] [Environment]::GetEnvironmentVariable($key,'Process')
         }
     }

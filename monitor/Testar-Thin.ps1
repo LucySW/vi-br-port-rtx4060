@@ -17,6 +17,8 @@ param(
     [ValidateSet('0','1')] [string] $MapSame = '0',
     [ValidateSet('0','1')] [string] $MapRuns = '0',
     [switch] $RegistrarStreaming,
+    [ValidateSet('Off','Record','Replay')] [string] $TapeMode = 'Off',
+    [string] $TapePath,
     [ValidateRange(5, 180)] [int] $Segundos = 75,
     [DateTimeOffset] $Inicio
 )
@@ -147,6 +149,13 @@ if ($Acao -eq 'Status') {
 if (!$Rodada) { throw 'Informe -Rodada A1, B1, B2, A2, A3 ou B3.' }
 
 if ($Acao -eq 'Abrir') {
+    if ($TapeMode -ne 'Off') {
+        if ($Experimento -ne 'MAPEAMENTO' -or !$TapePath -or $TrajetoCurto) { throw 'Fita requer MAPEAMENTO, caminho explícito e rodada fixa.' }
+        $TapePath = [IO.Path]::GetFullPath($TapePath)
+        if (!$TapePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Fita deve ficar sob work.' }
+        if ($TapeMode -eq 'Record' -and (Test-Path -LiteralPath $TapePath)) { throw 'A fita já existe.' }
+        if ($TapeMode -eq 'Replay' -and !(Test-Path -LiteralPath $TapePath -PathType Leaf)) { throw 'Fita inexistente.' }
+    }
     if ($SomenteSlotManual -and !$SlotAdicional) { throw 'Informe -SlotAdicional para usar -SomenteSlotManual.' }
     if (Get-Process -Name victory,game_scarlett_master -ErrorAction SilentlyContinue) {
         throw 'Já há uma sessão do jogo ou do runtime em andamento.'
@@ -255,12 +264,19 @@ if ($Acao -eq 'Abrir') {
     }
     $inputFile = Join-Path $attempt 'entrada-victory.txt'
     $runtimeCsv = Join-Path $attempt 'presents-runtime.csv'
+    $tapeControl = $null
+    if ($TapeMode -ne 'Off') {
+        $tapeControl = Join-Path $attempt 'input-tape-control'
+        [void][IO.Directory]::CreateDirectory($tapeControl)
+    }
     Write-Json (Join-Path $attempt 'rodada.json') ([ordered]@{
         rodada=$Rodada; experimento=$Experimento; thin=$thin; e5=$e5; wideWake=$wideWake; barMB=$barMB; workers=$threads; binaryHash=$config.binaryHash
         wavePairedFor=$wavePairedFor; launcherHash=$config.launcherHash
         mapThreads=if ($MapThreads) { $MapThreads } else { 1 }
         mapSame=$MapSame; mapRuns=$MapRuns
         wrapperPid=$PID; startedAt=$now.ToString('o'); data=$data; cache=$cache
+        tapeMode=$TapeMode; tapePath=$TapePath; tapeControl=$tapeControl
+        tapeHash=if ($TapeMode -eq 'Replay') { Get-Hash $TapePath } else { $null }
         manualSlot=$manualSlot; manualOnly=$SomenteSlotManual.IsPresent; inputFile=$inputFile; runtimeCsv=$runtimeCsv
     })
     $oldSettings = @{}
@@ -286,6 +302,12 @@ if ($Acao -eq 'Abrir') {
         $params.More.VICTORY_MAP_THREADS = [string] $(if ($MapThreads) { $MapThreads } else { 1 })
         $params.More.VICTORY_MAP_SAME = $MapSame
         $params.More.VICTORY_MAP_RUNS = $MapRuns
+        if ($TapeMode -ne 'Off') {
+            $params.More.VICTORY_ONE_PAD = '1'
+            $params.More.VICTORY_INPUT_CONTROL = $tapeControl
+            if ($TapeMode -eq 'Record') { $params.More.VICTORY_INPUT_RECORD = $TapePath }
+            else { $params.More.VICTORY_INPUT_REPLAY = $TapePath }
+        }
         if ($RegistrarStreaming) { $params.More.VICTORY_DSTORAGE_LOG = Join-Path $attempt 'streaming.tsv' }
         if ($Experimento -in 'LOCALLIGHTS','MAPEAMENTO') {
             $params.More.VICTORY_BENCHMARK_SETTINGS_JSON = Join-Path $attempt 'configuracao-efetiva.json'

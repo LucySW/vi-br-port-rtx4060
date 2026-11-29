@@ -57,3 +57,7 @@ Antes de integrar: teste funcional pertinente, A/A, A/B qualificado e reversão 
 [STATUS.md](STATUS.md) · [Auditoria aprofundada](AUDITORIA-APROFUNDADA-2026-11-29.md) · [Bancada](BANCADA.md) · [Triagem](TRIAGEM-2026-11-29-TARDE.md) · [Resultados](FASE-2026-11-29.md).
 
 Publicar somente documentação, scripts próprios e patches de código com procedência/licença verificadas. Excluir arquivos de jogo, chaves, saves, caches, executáveis, logs brutos e caminhos pessoais do Git. Não publicar uma build jogável como parte deste roadmap.
+
+## Progresso P0 — fita de entrada
+
+[Resultado PADTAPE](experimentos/PADTAPE.md): gravação e reprodução de controles validadas no runtime, inclusive duas partidas reais. O A/A não qualificou por diferenças na cena inicial/final e na carga, apesar de fita e configurações idênticas. O próximo experimento é normalizar o estado jogável e condicionar o início a marcos visuais/pose, registrando pontos intermediários. Só depois repetir o A/A e comparar bases. Não repetir às cegas a janela da varanda com câmera de inatividade.

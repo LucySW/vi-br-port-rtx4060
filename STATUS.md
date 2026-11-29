@@ -49,3 +49,7 @@ A referência continua ffbc3bf2 e a release candidata de aliases foi compilada e
 ## Auditoria aprofundada posterior
 
 Consulte [AUDITORIA-APROFUNDADA-2026-11-29.md](AUDITORIA-APROFUNDADA-2026-11-29.md) para o recálculo de 83 janelas, riscos de descritores, limites da auditoria e ordem revisada. A prioridade passa por qualificar a cena e medir omissões por motivo antes de promover candidatos. A paridade continua rejeitada; não iniciar matriz com flags ativas sem controle equivalente.
+
+## Progresso da reprodução de entradas
+
+[Experimento PADTAPE](experimentos/PADTAPE.md): release isolada 8585446b, 15 testes GameInput e 19 testes de monitor aprovados. Gravação real e dois replays consumiram a mesma fita integralmente, sem eventos colapsados (atrasos máximos 8 e 6 ms). A/A rejeitado por câmera/pose inicial e deriva de draws de 6,66% na janela. Próxima prioridade P0: porta de início baseada em estado visual de exploração, fora da câmera de inatividade, com pontos intermediários de validação. Não iniciar comparação de bases com essa fita ainda; referência ffbc3bf2 intacta.
